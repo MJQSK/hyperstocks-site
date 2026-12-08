@@ -2223,8 +2223,16 @@ async function fetchStockInsights(coin) {
 
   const refMarketCap = parseMoneyString(sumData.MarketCap?.value);
   const refPrevClose = parseMoneyString(sumData.PreviousClose?.value);
-  const refLastSale = parseMoneyString(infoData?.primaryData?.lastSalePrice);
-  const refPrice = refLastSale || refPrevClose;
+  const refPrimarySale = parseMoneyString(infoData?.primaryData?.lastSalePrice);
+  const refSecondarySale = parseMoneyString(infoData?.secondaryData?.lastSalePrice);
+  const isExtendedNasdaq = Boolean(
+    infoData?.marketStatus && /Global|Pre-Market|After-Hours|Extended/i.test(String(infoData.marketStatus))
+  );
+  // Nasdaq MarketCap reflects the official 4:00 PM ET close; during 23/5 Global Trading Session,
+  // primaryData holds the live overnight print while secondaryData/PreviousClose holds the 4 PM close.
+  const refPrice = isExtendedNasdaq
+    ? (refSecondarySale || refPrevClose || refPrimarySale)
+    : (refPrimarySale || refPrevClose || refSecondarySale);
   const impliedShares = !isIndexProxy && !isValPerp && refMarketCap && refPrice && refPrice > 0 ? refMarketCap / refPrice : null;
 
   const annualDividend = parseMoneyString(sumData.AnnualizedDividend?.value);
@@ -3728,6 +3736,234 @@ async function fetchPortfolioBenchmarkSeries(holdings, marketsMap, rangeKey = '1
   };
 }
 
+// MARK: U.S. 23/5 Market Session & Official 4:00 PM ET Close Helpers
+
+const US_MARKET_HOLIDAYS = new Set([
+  // 2025
+  '2025-01-01', '2025-01-09', '2025-01-20', '2025-02-17', '2025-04-18', '2025-05-26',
+  '2025-06-19', '2025-07-04', '2025-09-01', '2025-11-27', '2025-12-25',
+  // 2026
+  '2026-01-01', '2026-01-19', '2026-02-16', '2026-04-03', '2026-05-25',
+  '2026-06-19', '2026-07-03', '2026-09-07', '2026-11-26', '2026-12-25',
+  // 2027
+  '2027-01-01', '2027-01-18', '2027-02-15', '2027-03-26', '2027-05-31',
+  '2027-06-18', '2027-07-05', '2027-09-06', '2027-11-25', '2027-12-24',
+  // 2028
+  '2028-01-17', '2028-02-21', '2028-04-14', '2028-05-29', '2028-06-19',
+  '2028-07-04', '2028-09-04', '2028-11-23', '2028-12-25',
+]);
+
+const _nyDtf = typeof Intl !== 'undefined'
+  ? new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    })
+  : null;
+
+const _WD_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+function getNyClockParts(nowMs = Date.now()) {
+  if (!_nyDtf) {
+    const d = new Date(nowMs - 5 * 3600_000);
+    const y = d.getUTCFullYear();
+    const m = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    return {
+      year: y,
+      month: m,
+      day,
+      weekday: d.getUTCDay(),
+      hour: d.getUTCHours(),
+      minute: d.getUTCMinutes(),
+      dateKey: `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+    };
+  }
+  const parts = {};
+  for (const p of _nyDtf.formatToParts(new Date(nowMs))) {
+    if (p.type !== 'literal') parts[p.type] = p.value;
+  }
+  const year = parseInt(parts.year, 10);
+  const month = parseInt(parts.month, 10);
+  const day = parseInt(parts.day, 10);
+  const hour = parseInt(parts.hour, 10) % 24;
+  const minute = parseInt(parts.minute, 10);
+  const weekday = _WD_MAP[parts.weekday] ?? 0;
+  return {
+    year,
+    month,
+    day,
+    weekday,
+    hour,
+    minute,
+    dateKey: `${parts.year}-${parts.month}-${parts.day}`,
+  };
+}
+
+function getUsMarketSessionInfo(nowMs = Date.now(), isCrypto = false) {
+  if (isCrypto) {
+    return {
+      code: 'spot',
+      label: '24/7 Spot',
+      tone: 'spot',
+      detail: 'Native 24/7 Hyperliquid crypto market',
+    };
+  }
+  const ny = getNyClockParts(nowMs);
+  const mins = ny.hour * 60 + ny.minute;
+  const isHoliday = US_MARKET_HOLIDAYS.has(ny.dateKey);
+
+  // Full-day U.S. exchange holiday (note: overnight 23/5 can reopen at 9 PM ET before next trading day)
+  if (isHoliday && mins < 21 * 60) {
+    return {
+      code: 'holiday',
+      label: 'Holiday · Perps Live',
+      tone: 'perp',
+      detail: 'U.S. cash exchanges closed for holiday · Hyperliquid 24/7 perps active',
+    };
+  }
+
+  // Weekend: Fri >= 8:00 PM ET through Sun < 9:00 PM ET
+  if (
+    ny.weekday === 6 ||
+    (ny.weekday === 5 && mins >= 20 * 60) ||
+    (ny.weekday === 0 && mins < 21 * 60)
+  ) {
+    return {
+      code: 'weekend',
+      label: 'Weekend · Perps Live',
+      tone: 'perp',
+      detail: 'U.S. cash exchanges closed for weekend · Hyperliquid 24/7 perps active',
+    };
+  }
+
+  // Daily 23/5 maintenance pause: Mon–Thu 8:00 PM – 9:00 PM ET
+  if (ny.weekday >= 1 && ny.weekday <= 4 && mins >= 20 * 60 && mins < 21 * 60) {
+    return {
+      code: 'pause',
+      label: 'Pause · Perps Live',
+      tone: 'perp',
+      detail: 'Daily 8:00–9:00 PM ET 23/5 exchange pause · Hyperliquid 24/7 perps active',
+    };
+  }
+
+  // Overnight 23/5 Global Trading Session: Sun–Thu 9:00 PM – 4:00 AM ET
+  if (mins >= 21 * 60 || mins < 4 * 60) {
+    return {
+      code: 'overnight',
+      label: 'Overnight 23/5',
+      tone: 'overnight',
+      detail: 'NYSE Arca & Nasdaq 23/5 Global Trading Session (9:00 PM – 4:00 AM ET)',
+    };
+  }
+
+  // Early / Premarket: Mon–Fri 4:00 AM – 9:30 AM ET
+  if (mins >= 4 * 60 && mins < 9 * 60 + 30) {
+    return {
+      code: 'premarket',
+      label: 'Premarket',
+      tone: 'pre',
+      detail: 'U.S. Premarket / Early Session (4:00 AM – 9:30 AM ET)',
+    };
+  }
+
+  // Regular Core Session: Mon–Fri 9:30 AM – 4:00 PM ET
+  if (mins >= 9 * 60 + 30 && mins < 16 * 60) {
+    return {
+      code: 'regular',
+      label: 'Market Open',
+      tone: 'open',
+      detail: 'U.S. Core Regular Trading Session (9:30 AM – 4:00 PM ET)',
+    };
+  }
+
+  // Late / After-Hours: Mon–Fri 4:00 PM – 8:00 PM ET
+  return {
+    code: 'afterhours',
+    label: 'After-Hours',
+    tone: 'after',
+    detail: 'U.S. After-Hours / Late Session (4:00 PM – 8:00 PM ET)',
+  };
+}
+
+function getLastUsRegularCloseStartMs(nowMs = Date.now()) {
+  const ny = getNyClockParts(nowMs);
+  const mins = ny.hour * 60 + ny.minute;
+  // Walk back calendar days in NY until we hit the most recent completed 4:00 PM ET trading day
+  let d = new Date(Date.UTC(ny.year, ny.month - 1, ny.day, 12, 0, 0));
+  const todayCompleted = ny.weekday >= 1 && ny.weekday <= 5 && !US_MARKET_HOLIDAYS.has(ny.dateKey) && mins >= 16 * 60;
+  if (!todayCompleted) {
+    d = new Date(d.getTime() - 86400_000);
+  }
+  for (let i = 0; i < 10; i++) {
+    const wd = d.getUTCDay();
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    if (wd >= 1 && wd <= 5 && !US_MARKET_HOLIDAYS.has(key)) {
+      // Find the exact UTC hour where America/New_York == 15:00 (so 1h candle closes at 16:00 ET)
+      // 15:00 EDT = 19:00 UTC; 15:00 EST = 20:00 UTC
+      for (const utcHour of [19, 20]) {
+        const candMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), utcHour, 0, 0);
+        const check = getNyClockParts(candMs);
+        if (check.hour === 15 && check.dateKey === key) {
+          return { startMs: candMs, closeMs: candMs + 3600_000, dateKey: key };
+        }
+      }
+      const fallbackMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 20, 0, 0);
+      return { startMs: fallbackMs, closeMs: fallbackMs + 3600_000, dateKey: key };
+    }
+    d = new Date(d.getTime() - 86400_000);
+  }
+  return null;
+}
+
+const _us4pmCloseCache = new Map();
+
+async function fetchUs4pmClose(coin, livePrice = 0, category = 'stock', nowMs = Date.now()) {
+  if (!coin || category === 'crypto') return null;
+  const target = getLastUsRegularCloseStartMs(nowMs);
+  if (!target) return null;
+  const cacheKey = `${coin}|${target.startMs}`;
+  if (_us4pmCloseCache.has(cacheKey)) {
+    return _us4pmCloseCache.get(cacheKey);
+  }
+  try {
+    const raw = await hlInfo({
+      type: 'candleSnapshot',
+      req: {
+        coin,
+        interval: '1h',
+        startTime: target.startMs - 3 * 3600_000,
+        endTime: target.startMs + 2 * 3600_000,
+      },
+    });
+    if (!Array.isArray(raw) || raw.length === 0) {
+      _us4pmCloseCache.set(cacheKey, null);
+      return null;
+    }
+    let chosen = raw.find((c) => Number(c.t) === target.startMs);
+    if (!chosen) {
+      const prior = raw.filter((c) => Number(c.t) <= target.startMs).sort((a, b) => Number(b.t) - Number(a.t));
+      chosen = prior[0] || null;
+    }
+    const rawClose = chosen ? parseFloat(chosen.c) : NaN;
+    if (!Number.isFinite(rawClose) || rawClose <= 0) {
+      _us4pmCloseCache.set(cacheKey, null);
+      return null;
+    }
+    const closePx = livePrice > 0 ? normalizeSplitPrevDayPx(rawClose, livePrice, category) : rawClose;
+    const result = { closePx, dateKey: target.dateKey, startMs: target.startMs };
+    _us4pmCloseCache.set(cacheKey, result);
+    return result;
+  } catch {
+    return null;
+  }
+}
+
   HS.DEX_LABELS = DEX_LABELS;
   HS.COMPANY_NAMES = COMPANY_NAMES;
   HS.MAG7_PERP_TICKERS = MAG7_PERP_TICKERS;
@@ -3750,6 +3986,9 @@ async function fetchPortfolioBenchmarkSeries(holdings, marketsMap, rangeKey = '1
   HS.normalizeSplitPrevDayPx = normalizeSplitPrevDayPx;
   HS.normalizeIntraSeriesSplits = normalizeIntraSeriesSplits;
   HS.fetchPortfolioBenchmarkSeries = fetchPortfolioBenchmarkSeries;
+  HS.getUsMarketSessionInfo = getUsMarketSessionInfo;
+  HS.getLastUsRegularCloseStartMs = getLastUsRegularCloseStartMs;
+  HS.fetchUs4pmClose = fetchUs4pmClose;
   HS.RANGE_PRESETS = RANGE_PRESETS;
 })(window);
 

@@ -3771,7 +3771,100 @@ body.color-asia .book-row.bid .book-depth { background: var(--bull-bg); }
 body.color-asia .er-badge.beat { border-color: rgba(var(--bull-rgb), 0.32); }
 body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
 
-/* Small Region Color Toggle (Western Green-Up vs Asia Red-Up) */
+/* Small Region Color Toggle (Western Green-Up vs Asia Red-Up) & Change Basis Toggle (vs 4PM ET vs 24h) */
+.change-basis-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.change-basis-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.change-basis-btn.active-4pm {
+  background: rgba(80, 227, 194, 0.12);
+  border-color: rgba(80, 227, 194, 0.36);
+  color: var(--accent);
+}
+
+.session-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(148, 163, 184, 0.10);
+  color: var(--text-secondary);
+}
+
+.session-pill::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.session-pill.tone-open {
+  background: rgba(0, 211, 149, 0.13);
+  border-color: rgba(0, 211, 149, 0.38);
+  color: #00d395;
+}
+
+.session-pill.tone-pre {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.36);
+  color: #fbbf24;
+}
+
+.session-pill.tone-overnight {
+  background: rgba(80, 227, 194, 0.12);
+  border-color: rgba(80, 227, 194, 0.38);
+  color: #50e3c2;
+}
+
+.session-pill.tone-after {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.36);
+  color: #38bdf8;
+}
+
+.session-pill.tone-perp {
+  background: rgba(167, 139, 250, 0.13);
+  border-color: rgba(167, 139, 250, 0.38);
+  color: #c4b5fd;
+}
+
+.session-pill.tone-spot {
+  background: rgba(80, 227, 194, 0.11);
+  border-color: rgba(80, 227, 194, 0.32);
+  color: #50e3c2;
+}
+
 .color-region-btn {
   display: inline-flex;
   align-items: center;

@@ -14,6 +14,9 @@
     detectSplitFactor,
     normalizeSplitPrevDayPx,
     fetchPortfolioBenchmarkSeries,
+    getUsMarketSessionInfo,
+    getLastUsRegularCloseStartMs,
+    fetchUs4pmClose,
     resolveCoinTicker,
     loadNativePrefs,
     saveNativePrefs,
@@ -152,6 +155,7 @@
         holdings: [], // { id, symbol, side: 'long'|'short', qty, avgPrice, note }
         deviceOverride: 'auto', // 'auto' | 'iphone' | 'duo-folded' | 'duo-unfolded' | 'ipad'
         colorScheme: 'west', // 'west' (green up / red down) | 'asia' (red up / green down)
+        changeBasis: 'close4pm', // 'close4pm' (vs 4:00 PM ET close) | '24h' (Hyperliquid rolling 24h UTC)
       };
 
       // Adaptive iOS / iPadOS / iPhone Duo hardware profile state
@@ -244,8 +248,17 @@
       this.ws.connect();
       await this.loadMarkets(true);
 
-      // Periodic refresh of 24h volume, OI, funding, prevDayPx
+      // Periodic refresh of 24h volume, OI, funding, prevDayPx + 23/5 session pill & 4PM close rollover
       this._refreshTimer = setInterval(() => this.loadMarkets(false), 15_000);
+      this._sessionTimer = setInterval(() => {
+        this._renderSessionPills();
+        if (this.prefs.changeBasis === 'close4pm') {
+          const target = getLastUsRegularCloseStartMs?.();
+          if (target && target.startMs !== this._last4pmTargetStartMs) {
+            this._hydrate4pmCloses();
+          }
+        }
+      }, 30_000);
     }
 
     _syncWebMobileLayout() {
@@ -274,6 +287,7 @@
         marketCountPill: document.getElementById('marketCountPill'),
         portfolioBanner: document.getElementById('portfolioBanner'),
         bannerTotalVal: document.getElementById('bannerTotalVal'),
+        banner24hLabel: document.getElementById('banner24hLabel'),
         banner24hPnl: document.getElementById('banner24hPnl'),
         bannerTotalPnl: document.getElementById('bannerTotalPnl'),
 
@@ -282,6 +296,8 @@
         btnLayoutInsights: document.getElementById('btnLayoutInsights'),
         btnLayoutPortfolio: document.getElementById('btnLayoutPortfolio'),
         btnLayoutTools: document.getElementById('btnLayoutTools'),
+        btnChangeBasis: document.getElementById('btnChangeBasis'),
+        changeBasisLabel: document.getElementById('changeBasisLabel'),
         btnColorRegion: document.getElementById('btnColorRegion'),
         colorRegionLabel: document.getElementById('colorRegionLabel'),
         btnRefresh: document.getElementById('btnRefresh'),
@@ -297,6 +313,8 @@
         categoryTabs: document.getElementById('categoryTabs'),
         dexSelect: document.getElementById('dexSelect'),
         sortSelect: document.getElementById('sortSelect'),
+        sortChangeOption: document.getElementById('sortChangeOption'),
+        marketListPctHdr: document.getElementById('marketListPctHdr'),
         marketList: document.getElementById('marketList'),
 
         singleStage: document.getElementById('singleStage'),
@@ -311,6 +329,11 @@
         btnQuickAddHolding: document.getElementById('btnQuickAddHolding'),
         activeTicker: document.getElementById('activeTicker'),
         activeDexBadge: document.getElementById('activeDexBadge'),
+        activeSessionPill: document.getElementById('activeSessionPill'),
+        insSessionPill: document.getElementById('insSessionPill'),
+        pf24hLabel: document.getElementById('pf24hLabel'),
+        pfTopMoverLabel: document.getElementById('pfTopMoverLabel'),
+        pfHoldings24hHdr: document.getElementById('pfHoldings24hHdr'),
         activeCompany: document.getElementById('activeCompany'),
         activePrice: document.getElementById('activePrice'),
         activeChange: document.getElementById('activeChange'),
@@ -528,6 +551,9 @@
       if (saved.colorScheme === 'asia' || saved.colorScheme === 'west') {
         this.prefs.colorScheme = saved.colorScheme;
       }
+      if (saved.changeBasis === 'close4pm' || saved.changeBasis === '24h') {
+        this.prefs.changeBasis = saved.changeBasis;
+      }
     }
 
     _persistPrefs() {
@@ -592,8 +618,148 @@
       this.el.portfolioStage.classList.toggle('hidden', this.prefs.layout !== 'portfolio');
       this.el.toolsStage?.classList.toggle('hidden', this.prefs.layout !== 'tools');
       this._applyColorScheme(false);
+      this._applyChangeBasis(false);
       this._syncCompareUI();
       this._syncMobileTabbar();
+    }
+
+    _getMarketChange(m) {
+      if (!m) return { refPx: 0, change: 0, pct: 0, is4pm: false };
+      const use4pm =
+        this.prefs.changeBasis === 'close4pm' &&
+        m.category !== 'crypto' &&
+        Number.isFinite(m.close4pmPx) &&
+        m.close4pmPx > 0;
+      if (use4pm) {
+        const chg = m.price - m.close4pmPx;
+        const pct = (chg / m.close4pmPx) * 100;
+        return { refPx: m.close4pmPx, change: chg, pct, is4pm: true };
+      }
+      return {
+        refPx: m.prevDayPx > 0 ? m.prevDayPx : m.price,
+        change: m.change24h || 0,
+        pct: m.change24hPct || 0,
+        is4pm: false,
+      };
+    }
+
+    _applyChangeBasis(refreshUI = false) {
+      const is4pm = this.prefs.changeBasis === 'close4pm';
+      if (this.el.changeBasisLabel) {
+        this.el.changeBasisLabel.textContent = is4pm ? 'vs 4PM' : '24h';
+      }
+      if (this.el.btnChangeBasis) {
+        this.el.btnChangeBasis.classList.toggle('active-4pm', is4pm);
+        this.el.btnChangeBasis.title = is4pm
+          ? 'Price Change Baseline: vs 4:00 PM ET Close (U.S. Stock Convention). Click for Rolling 24h (Hyperliquid UTC).'
+          : 'Price Change Baseline: Rolling 24h (Hyperliquid 00:00 UTC). Click for vs 4:00 PM ET Close.';
+      }
+      if (this.el.banner24hLabel) this.el.banner24hLabel.textContent = is4pm ? 'TODAY P/L' : '24H P/L';
+      if (this.el.marketListPctHdr) this.el.marketListPctHdr.textContent = is4pm ? 'PRICE / 4PM' : 'PRICE / 24H';
+      if (this.el.sortChangeOption) this.el.sortChangeOption.textContent = is4pm ? 'Sort: Day %' : 'Sort: 24h %';
+      if (this.el.pf24hLabel) this.el.pf24hLabel.textContent = is4pm ? "Today's Profit / Loss" : '24h Profit / Loss';
+      if (this.el.pfTopMoverLabel) this.el.pfTopMoverLabel.textContent = is4pm ? 'Top Mover (Today)' : 'Top Mover (24h)';
+      if (this.el.pfHoldings24hHdr) this.el.pfHoldings24hHdr.textContent = is4pm ? 'Day P/L' : '24h P/L';
+
+      if (refreshUI) {
+        this.renderMarketList();
+        this._renderActiveHeader();
+        for (const pane of this.gridControllers) {
+          const pm = this.markets.get(pane.symbol);
+          if (pm) this._updateGridPaneHeader(pane, pm);
+        }
+        this.renderPortfolio(true);
+        if (this.prefs.layout === 'insights' && this.activeInsightsSymbol) {
+          this._renderInsightsDynamic(this.activeInsights, this.activeInsightsSymbol);
+        }
+        if (is4pm) this._hydrate4pmCloses();
+      }
+    }
+
+    _renderSessionPills() {
+      if (!getUsMarketSessionInfo) return;
+      const updatePill = (pillEl, symId) => {
+        if (!pillEl) return;
+        const m = this.markets.get(symId);
+        if (!m) {
+          pillEl.classList.add('hidden');
+          return;
+        }
+        const info = getUsMarketSessionInfo(Date.now(), m.category === 'crypto');
+        pillEl.textContent = info.label;
+        pillEl.title = info.detail;
+        pillEl.className = `session-pill tone-${info.tone}`;
+      };
+      updatePill(this.el.activeSessionPill, this.prefs.activeSymbol);
+      updatePill(this.el.insSessionPill, this.activeInsightsSymbol || this.prefs.activeSymbol);
+    }
+
+    async _hydrate4pmCloses(priorityIds = []) {
+      if (!fetchUs4pmClose || !getLastUsRegularCloseStartMs) return;
+      const target = getLastUsRegularCloseStartMs();
+      if (!target) return;
+      this._last4pmTargetStartMs = target.startMs;
+
+      const ordered = [];
+      const seen = new Set();
+      const enqueue = (id) => {
+        if (!id || seen.has(id)) return;
+        const m = this.markets.get(id);
+        if (!m || m.category === 'crypto') return;
+        if (m.close4pmKey === target.startMs && Number.isFinite(m.close4pmPx) && m.close4pmPx > 0) return;
+        seen.add(id);
+        ordered.push(id);
+      };
+
+      for (const id of priorityIds) enqueue(id);
+      enqueue(this.prefs.activeSymbol);
+      for (const h of this.prefs.holdings) enqueue(h.symbol);
+      for (const p of this.prefs.gridPanes || []) enqueue(p.symbol);
+      for (const id of this.prefs.watchlist) enqueue(id);
+      // Also hydrate top 45 liquid stocks in sidebar so sidebar rows match vs 4PM ET close
+      const topStocks = Array.from(this.markets.values())
+        .filter((m) => m.category !== 'crypto')
+        .sort((a, b) => b.dayNtlVlm - a.dayNtlVlm)
+        .slice(0, 45);
+      for (const m of topStocks) enqueue(m.id);
+
+      if (ordered.length === 0) return;
+      const heldSet = new Set(this.prefs.holdings.map((h) => h.symbol));
+      const runSeq = ++this._4pmHydrateSeq || (this._4pmHydrateSeq = 1);
+      const CONCURRENCY = 4;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (cursor < ordered.length) {
+          if (this._4pmHydrateSeq !== runSeq) return;
+          const id = ordered[cursor++];
+          const m = this.markets.get(id);
+          if (!m) continue;
+          const res = await fetchUs4pmClose(id, m.price, m.category);
+          if (!res || !Number.isFinite(res.closePx) || res.closePx <= 0) continue;
+          const cur = this.markets.get(id);
+          if (!cur) continue;
+          cur.close4pmPx = res.closePx;
+          cur.close4pmKey = res.startMs;
+
+          if (this.prefs.changeBasis === 'close4pm') {
+            this._patchSidebarRow(cur, null);
+            if (id === this.prefs.activeSymbol) this._renderActiveHeader();
+            for (const pane of this.gridControllers) {
+              if (pane.symbol === id) this._updateGridPaneHeader(pane, cur);
+            }
+            if (heldSet.has(id)) this._schedulePortfolioRender();
+            if (this.prefs.layout === 'insights' && id === this.activeInsightsSymbol) {
+              this._renderInsightsDynamic(this.activeInsights, id);
+            }
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ordered.length) }, () => worker()));
+      if (this.prefs.changeBasis === 'close4pm' && this.sortBy === 'change') {
+        this.renderMarketList();
+      }
     }
 
     _applyColorScheme(redrawCharts = false) {
@@ -733,6 +899,16 @@
       this.el.btnLayoutInsights.addEventListener('click', () => this.setLayout('insights'));
       this.el.btnLayoutPortfolio.addEventListener('click', () => this.setLayout('portfolio'));
       this.el.btnLayoutTools?.addEventListener('click', () => this.setLayout('tools'));
+      this.el.btnChangeBasis?.addEventListener('click', () => {
+        this.prefs.changeBasis = this.prefs.changeBasis === 'close4pm' ? '24h' : 'close4pm';
+        this._persistPrefs();
+        this._applyChangeBasis(true);
+        this.showToast(
+          this.prefs.changeBasis === 'close4pm'
+            ? 'Price Change: vs 4:00 PM ET Close (Stocks)'
+            : 'Price Change: Rolling 24h (Hyperliquid UTC)'
+        );
+      });
       this.el.btnColorRegion?.addEventListener('click', () => {
         this.prefs.colorScheme = this.prefs.colorScheme === 'asia' ? 'west' : 'asia';
         this._persistPrefs();
@@ -1645,9 +1821,15 @@
 
         for (const m of markets) {
           const prev = this.markets.get(m.id);
-          if (prev && prev.price !== m.price) {
-            m.flashDir = m.price > prev.price ? 'up' : 'down';
-            m.flashTs = Date.now();
+          if (prev) {
+            if (Number.isFinite(prev.close4pmPx) && prev.close4pmPx > 0) {
+              m.close4pmPx = prev.close4pmPx;
+              m.close4pmKey = prev.close4pmKey;
+            }
+            if (prev.price !== m.price) {
+              m.flashDir = m.price > prev.price ? 'up' : 'down';
+              m.flashTs = Date.now();
+            }
           }
           this.markets.set(m.id, m);
           this.tickerFallbackIndex.set(m.id, m.id);
@@ -1699,6 +1881,8 @@
             this.renderPortfolio(true);
           }
         }
+        // Hydrate 4:00 PM ET closes after initial chart/view load so active chart never contends for sockets
+        this._hydrate4pmCloses();
       } catch (err) {
         console.error('loadMarkets error:', err);
         if (isInitial) {
@@ -2175,7 +2359,8 @@
               const isSel = idx >= 0;
               const col = isSel ? COMPARE_COLORS[idx % COMPARE_COLORS.length] : null;
               const dexCls = this._dexBadgeClass(m.dex);
-              const sign = m.change24hPct >= 0 ? '+' : '';
+              const chgInfo = this._getMarketChange(m);
+              const sign = chgInfo.pct >= 0 ? '+' : '';
               return `
                 <button type="button" class="compare-res-row ${isSel ? 'selected' : ''}" data-cmpid="${escHtml(m.id)}">
                   <span class="compare-res-left">
@@ -2186,7 +2371,7 @@
                   </span>
                   <span style="font-family:var(--font-mono);font-size:11px;display:flex;align-items:center;gap:8px;flex-shrink:0">
                     <span>$${formatPrice(m.price)}</span>
-                    <span class="${m.change24hPct >= 0 ? 'pct-up' : 'pct-down'}">${sign}${m.change24hPct.toFixed(2)}%</span>
+                    <span class="${chgInfo.pct >= 0 ? 'pct-up' : 'pct-down'}">${sign}${chgInfo.pct.toFixed(2)}%</span>
                   </span>
                 </button>`;
             })
@@ -2425,14 +2610,15 @@
       const sf = val.splitFactor || 1;
 
       if (m) {
-        let chg = m.change24h;
-        let pct = m.change24hPct;
+        const basis = this._getMarketChange(m);
+        let chg = basis.change;
+        let pct = basis.pct;
         let splitNote = '';
-        // If Hyperliquid prevDayPx is still pre-split on split day, show accurate split-adjusted 24h change
-        if (sf !== 1 && m.prevDayPx > 0 && livePrice > 0) {
-          const prevSplit = detectSplitFactor(m.prevDayPx, livePrice);
+        // If Hyperliquid prevDayPx is still pre-split on split day, show accurate split-adjusted change
+        if (sf !== 1 && basis.refPx > 0 && livePrice > 0) {
+          const prevSplit = detectSplitFactor(basis.refPx, livePrice);
           if (Math.abs(prevSplit.factor - sf) / Math.max(1e-6, sf) <= 0.15) {
-            const adjPrev = m.prevDayPx / sf;
+            const adjPrev = basis.refPx / sf;
             chg = livePrice - adjPrev;
             pct = adjPrev > 0 ? (chg / adjPrev) * 100 : 0;
             splitNote = ` · ${val.splitLabel}`;
@@ -2446,6 +2632,7 @@
         this.el.insLiveChange.textContent = '—';
         this.el.insLiveChange.className = 'big-change';
       }
+      this._renderSessionPills();
 
       // 2. Adaptive Live Valuation / Market Analytics Grid
       const kind = ins?.assetKind || 'stock';
@@ -3644,9 +3831,10 @@
       ctrl.dexEl.textContent = m.dex;
       ctrl.dexEl.className = `dex-badge ${this._dexBadgeClass(m.dex)}`;
       ctrl.priceEl.textContent = `$${formatPrice(m.price)}`;
-      const sign = m.change24hPct >= 0 ? '+' : '';
-      ctrl.pctEl.textContent = `${sign}${m.change24hPct.toFixed(2)}%`;
-      ctrl.pctEl.className = `pane-pct ${m.change24hPct >= 0 ? 'pct-up' : 'pct-down'}`;
+      const chg = this._getMarketChange(m);
+      const sign = chg.pct >= 0 ? '+' : '';
+      ctrl.pctEl.textContent = `${sign}${chg.pct.toFixed(2)}%`;
+      ctrl.pctEl.className = `pane-pct ${chg.pct >= 0 ? 'pct-up' : 'pct-down'}`;
     }
 
     // MARK: Real-Time Portfolio Calculations, Banner & Tab Rendering
@@ -3671,7 +3859,8 @@
       for (const h of this.prefs.holdings) {
         const m = this.markets.get(h.symbol);
         const livePrice = m ? m.price : h.avgPrice;
-        const prevDayPx = m && m.prevDayPx > 0 ? m.prevDayPx : livePrice;
+        const refInfo = m ? this._getMarketChange(m) : null;
+        const prevDayPx = refInfo && refInfo.refPx > 0 ? refInfo.refPx : livePrice;
         const costBasis = h.qty * h.avgPrice;
         const isShort = h.side === 'short';
 
@@ -3740,9 +3929,10 @@
       this.el.pfTotalValue.textContent = formatUsd(stats.totalValue);
       this.el.pfCostSub.textContent = `Cost Basis: ${formatUsd(stats.totalCost)} · ${stats.items.length} ${stats.items.length === 1 ? 'Holding' : 'Holdings'}`;
 
+      const is4pm = this.prefs.changeBasis === 'close4pm';
       this.el.pf24hPnl.textContent = formatUsd(stats.totalPnl24h, true);
       this.el.pf24hPnl.className = `kpi-value ${cls24}`;
-      this.el.pf24hPct.textContent = `${s24}${stats.pnl24hPct.toFixed(2)}% over last 24h`;
+      this.el.pf24hPct.textContent = `${s24}${stats.pnl24hPct.toFixed(2)}% ${is4pm ? 'vs 4PM ET close' : 'over last 24h'}`;
       this.el.pf24hPct.className = `kpi-sub ${cls24}`;
 
       this.el.pfTotalPnl.textContent = formatUsd(stats.totalPnl, true);
@@ -3755,7 +3945,7 @@
         const mCls = top.pos24hPct >= 0 ? 'up' : 'down';
         this.el.pfTopMover.textContent = `${top.ticker} ${top.pos24hPct >= 0 ? '+' : ''}${top.pos24hPct.toFixed(2)}%`;
         this.el.pfTopMover.className = `kpi-value ${mCls}`;
-        this.el.pfTopMoverSub.textContent = `24h Impact: ${formatUsd(top.pos24hPnl, true)}`;
+        this.el.pfTopMoverSub.textContent = `${is4pm ? 'Day' : '24h'} Impact: ${formatUsd(top.pos24hPnl, true)}`;
         this.el.pfTopMoverSub.className = `kpi-sub ${mCls}`;
       } else {
         this.el.pfTopMover.textContent = '—';
@@ -4534,7 +4724,7 @@
 
       list.sort((a, b) => {
         if (this.sortBy === 'volume') return b.dayNtlVlm - a.dayNtlVlm;
-        if (this.sortBy === 'change') return b.change24hPct - a.change24hPct;
+        if (this.sortBy === 'change') return this._getMarketChange(b).pct - this._getMarketChange(a).pct;
         if (this.sortBy === 'price') return b.price - a.price;
         return a.ticker.localeCompare(b.ticker);
       });
@@ -4556,8 +4746,9 @@
         row.className = `market-row ${isActive ? 'active' : ''}`;
         row.dataset.id = m.id;
 
-        const sign = m.change24hPct >= 0 ? '+' : '';
-        const pctCls = m.change24hPct >= 0 ? 'pct-up' : 'pct-down';
+        const chg = this._getMarketChange(m);
+        const sign = chg.pct >= 0 ? '+' : '';
+        const pctCls = chg.pct >= 0 ? 'pct-up' : 'pct-down';
         const subText = m.companyName || m.dexLabel;
 
         row.innerHTML = `
@@ -4574,7 +4765,7 @@
           <div class="row-right">
             <div class="row-price">$${formatPrice(m.price)}</div>
             <div class="row-meta">
-              <span class="${pctCls}">${sign}${m.change24hPct.toFixed(2)}%</span>
+              <span class="${pctCls}">${sign}${chg.pct.toFixed(2)}%</span>
               <span class="row-vol">$${formatCompact(m.dayNtlVlm)}</span>
             </div>
           </div>
@@ -4623,13 +4814,16 @@
       const entry = this.rowElements.get(m.id);
       if (!entry) return;
       entry.priceEl.textContent = `$${formatPrice(m.price)}`;
-      const sign = m.change24hPct >= 0 ? '+' : '';
-      entry.pctEl.textContent = `${sign}${m.change24hPct.toFixed(2)}%`;
-      entry.pctEl.className = m.change24hPct >= 0 ? 'pct-up' : 'pct-down';
+      const chg = this._getMarketChange(m);
+      const sign = chg.pct >= 0 ? '+' : '';
+      entry.pctEl.textContent = `${sign}${chg.pct.toFixed(2)}%`;
+      entry.pctEl.className = chg.pct >= 0 ? 'pct-up' : 'pct-down';
 
-      entry.row.classList.remove('flash-up', 'flash-down');
-      void entry.row.offsetWidth;
-      entry.row.classList.add(dir === 'up' ? 'flash-up' : 'flash-down');
+      if (dir) {
+        entry.row.classList.remove('flash-up', 'flash-down');
+        void entry.row.offsetWidth;
+        entry.row.classList.add(dir === 'up' ? 'flash-up' : 'flash-down');
+      }
     }
 
     _highlightActiveRow() {
@@ -4660,6 +4854,7 @@
       this.el.activeTicker.textContent = m.ticker;
       this.el.activeDexBadge.textContent = m.dex;
       this.el.activeDexBadge.className = `dex-badge ${this._dexBadgeClass(m.dex)}`;
+      this._renderSessionPills();
       this.el.activeCompany.textContent = m.companyName ? `${m.companyName} · ${m.dexLabel}` : `${m.dexLabel} ${m.isSpot ? 'Spot' : 'Perp'}`;
 
       this.el.activePrice.textContent = `$${formatPrice(m.price)}`;
@@ -4671,10 +4866,14 @@
         setTimeout(() => (this.el.activePrice.style.color = ''), 320);
       }
 
-      const up = m.change24h >= 0;
+      const chg = this._getMarketChange(m);
+      const up = chg.change >= 0;
       const sign = up ? '+' : '-';
-      this.el.activeChange.textContent = `${sign}$${formatPrice(Math.abs(m.change24h))} (${up ? '+' : ''}${m.change24hPct.toFixed(2)}%)`;
+      this.el.activeChange.textContent = `${sign}$${formatPrice(Math.abs(chg.change))} (${up ? '+' : ''}${chg.pct.toFixed(2)}%)`;
       this.el.activeChange.className = `big-change ${up ? 'up' : 'down'}`;
+      if (this.prefs.changeBasis === 'close4pm' && m.category !== 'crypto' && !chg.is4pm) {
+        this._hydrate4pmCloses([m.id]);
+      }
 
       this.el.statOracle.textContent = `$${formatPrice(m.oraclePx)}`;
       this.el.statMark.textContent = `$${formatPrice(m.markPx)}`;

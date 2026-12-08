@@ -10,7 +10,7 @@
   <meta property="og:site_name" content="HyperStocks" />
   <meta property="og:title" content="HyperStocks: 24/7 Equity Perpetuals &amp; Live Portfolio App" />
   <meta property="og:description" content="Free cross-platform 24/7 market terminal and live mark-to-market portfolio tracker for Web, macOS, Windows, and Android. No login, no wallet, no ads." />
-  <meta property="og:image" content="https://mjqsk.github.io/hyperstocks-site/og-preview.png?v=1795760946" />
+  <meta property="og:image" content="https://mjqsk.github.io/hyperstocks-site/og-preview.png?v=1796723415" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
@@ -18,7 +18,7 @@
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="HyperStocks: 24/7 Equity Perpetuals &amp; Live Portfolio App" />
   <meta name="twitter:description" content="Free cross-platform 24/7 market terminal and live mark-to-market portfolio tracker for Web, macOS, Windows, and Android. No login, no wallet, no ads." />
-  <meta name="twitter:image" content="https://mjqsk.github.io/hyperstocks-site/og-preview.png?v=1795760946" />
+  <meta name="twitter:image" content="https://mjqsk.github.io/hyperstocks-site/og-preview.png?v=1796723415" />
   <meta name="theme-color" content="#0b1019" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -27,9 +27,9 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="apple-touch-icon" href="icon-1024.png" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23090d14'/%3E%3Crect x='4' y='10' width='3.2' height='8' rx='1' fill='%2300d395'/%3E%3Crect x='10.4' y='7' width='3.2' height='7' rx='1' fill='%23ff4d6d'/%3E%3Crect x='16.8' y='4' width='3.2' height='9' rx='1' fill='%2350e3c2'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="styles.css?v=1795760946" />
-  <link rel="stylesheet" href="mobile.css?v=1795760946" />
-  <link rel="stylesheet" href="web-downloads.css?v=1795760946" />
+  <link rel="stylesheet" href="styles.css?v=1796723415" />
+  <link rel="stylesheet" href="mobile.css?v=1796723415" />
+  <link rel="stylesheet" href="web-downloads.css?v=1796723415" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -61,7 +61,7 @@
         </span>
         <span class="pb-sep"></span>
         <span class="pb-section">
-          <span class="pb-label">24H P/L</span>
+          <span id="banner24hLabel" class="pb-label">TODAY P/L</span>
           <span id="banner24hPnl" class="pb-pnl neutral">$0.00 (0.00%)</span>
         </span>
         <span class="pb-sep"></span>
@@ -81,6 +81,9 @@
           <button id="btnLayoutPortfolio" class="seg-btn" title="Live Portfolio Holdings (⌘4)">Portfolio</button>
           <button id="btnLayoutTools" class="seg-btn" title="Trading Calculators & Tools (⌘5)">Tools</button>
         </div>
+        <button id="btnChangeBasis" class="change-basis-btn active-4pm" title="Price Change Baseline: vs 4:00 PM ET Close (U.S. Stock Convention). Click for Rolling 24h (Hyperliquid UTC).">
+          <span id="changeBasisLabel">vs 4PM</span>
+        </button>
         <button id="btnColorRegion" class="color-region-btn" title="Market Colors: Western (Green Up / Red Down). Click for Asia (Red Up / Green Down).">
           <span class="cr-arrows"><span class="cr-up">▲</span><span class="cr-down">▼</span></span>
           <span id="colorRegionLabel">US</span>
@@ -128,7 +131,7 @@
           </select>
           <select id="sortSelect" class="mini-select" title="Sort markets">
             <option value="volume">Sort: 24h Vol</option>
-            <option value="change">Sort: 24h %</option>
+            <option id="sortChangeOption" value="change">Sort: Day %</option>
             <option value="price">Sort: Price</option>
             <option value="name">Sort: A–Z</option>
           </select>
@@ -136,7 +139,7 @@
 
         <div class="market-list-header">
           <span>ASSET</span>
-          <span>PRICE / 24H</span>
+          <span id="marketListPctHdr">PRICE / 4PM</span>
         </div>
 
         <div id="marketList" class="market-list">
@@ -167,6 +170,7 @@
               <div class="asset-title-row">
                 <h1 id="activeTicker">—</h1>
                 <span id="activeDexBadge" class="dex-badge">xyz</span>
+                <span id="activeSessionPill" class="session-pill hidden"></span>
                 <button id="btnAlertToggle" class="alert-btn" title="Set Price Alert">
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
@@ -624,6 +628,7 @@
               <div class="ins-title-row">
                 <h1 id="insTicker">—</h1>
                 <span id="insDexBadge" class="dex-badge dex-xyz">xyz</span>
+                <span id="insSessionPill" class="session-pill hidden"></span>
                 <span id="insExchangeBadge" class="ins-meta-tag">—</span>
                 <span id="insSectorBadge" class="ins-meta-tag hidden">—</span>
                 <span id="insIndustryBadge" class="ins-meta-tag hidden">—</span>
@@ -792,9 +797,9 @@
               <div id="pfCostSub" class="kpi-sub">Cost Basis: $0.00 · 0 Holdings</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-label">24h Profit / Loss</div>
+              <div id="pf24hLabel" class="kpi-label">Today's Profit / Loss</div>
               <div id="pf24hPnl" class="kpi-value neutral">$0.00</div>
-              <div id="pf24hPct" class="kpi-sub neutral">0.00% today</div>
+              <div id="pf24hPct" class="kpi-sub neutral">0.00% vs 4PM ET close</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label">Total Unrealized P/L</div>
@@ -802,7 +807,7 @@
               <div id="pfTotalPct" class="kpi-sub neutral">0.00% all-time</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-label">Top Mover (24h)</div>
+              <div id="pfTopMoverLabel" class="kpi-label">Top Mover (Today)</div>
               <div id="pfTopMover" class="kpi-value">—</div>
               <div id="pfTopMoverSub" class="kpi-sub">Add holdings to track live</div>
             </div>
@@ -947,7 +952,7 @@
                     <th class="num">Live Price</th>
                     <th class="num">Market Value</th>
                     <th class="num">Weight</th>
-                    <th class="num">24h P/L</th>
+                    <th id="pfHoldings24hHdr" class="num">Day P/L</th>
                     <th class="num">Total P/L</th>
                     <th class="num">Actions</th>
                   </tr>
@@ -1525,11 +1530,11 @@
     <div id="toastContainer" class="toast-container"></div>
   </div>
 
-  <script src="config.js?v=1795760946"></script>
-  <script defer src="web-downloads.js?v=1795760946"></script>
-  <script defer src="chart.js?v=1795760946"></script>
-  <script defer src="hyperliquid.js?v=1795760946"></script>
-  <script defer src="tools.js?v=1795760946"></script>
-  <script defer src="app.js?v=1795760946"></script>
+  <script src="config.js?v=1796723415"></script>
+  <script defer src="web-downloads.js?v=1796723415"></script>
+  <script defer src="chart.js?v=1796723415"></script>
+  <script defer src="hyperliquid.js?v=1796723415"></script>
+  <script defer src="tools.js?v=1796723415"></script>
+  <script defer src="app.js?v=1796723415"></script>
 </body>
 </html>
