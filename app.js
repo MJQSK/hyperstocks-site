@@ -670,7 +670,7 @@
         }
         this.renderPortfolio(true);
         if (this.prefs.layout === 'insights' && this.activeInsightsSymbol) {
-          this._renderInsightsDynamic(this.activeInsights, this.activeInsightsSymbol);
+          this.renderInsights(null);
         }
         if (is4pm) this._hydrate4pmCloses();
       }
@@ -750,7 +750,7 @@
             }
             if (heldSet.has(id)) this._schedulePortfolioRender();
             if (this.prefs.layout === 'insights' && id === this.activeInsightsSymbol) {
-              this._renderInsightsDynamic(this.activeInsights, id);
+              this._scheduleInsightsRender();
             }
           }
         }
