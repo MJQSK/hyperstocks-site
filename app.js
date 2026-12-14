@@ -2488,14 +2488,20 @@
       try {
         const ins = await fetchStockInsights(symbol);
         if (this.prefs.activeSymbol !== symbol) return;
-        if (ins && (ins.ttmEps || ins.forwardEps)) {
+        const hasHistory = Array.isArray(ins?.epsHistory) && ins.epsHistory.length > 0;
+        if (ins && (ins.ttmEps != null || ins.forwardEps != null || hasHistory)) {
           const m = this.markets.get(symbol);
           const sf = m && ins.refPrice ? detectSplitFactor(ins.refPrice, m.price).factor : 1;
           this.mainChart?.setFundamentalContext({
             ticker: ins.ticker,
             ttmEps: Number.isFinite(ins.ttmEps) ? ins.ttmEps / sf : null,
             forwardEps: Number.isFinite(ins.forwardEps) ? ins.forwardEps / sf : null,
+            epsHistory: hasHistory
+              ? ins.epsHistory.map((pt) => ({ t: pt.t, eps: pt.eps / sf, date: pt.date || '' }))
+              : [],
           });
+        } else {
+          this.mainChart?.setFundamentalContext(null);
         }
       } catch (_) {}
     }
@@ -2526,14 +2532,20 @@
         if (seq !== this._insightsLoadSeq) return;
         this.activeInsights = ins;
         this.activeInsightsSymbol = symbol;
-        if (ins && (ins.ttmEps || ins.forwardEps)) {
+        const hasHistory = Array.isArray(ins?.epsHistory) && ins.epsHistory.length > 0;
+        if (ins && (ins.ttmEps != null || ins.forwardEps != null || hasHistory)) {
           const m = this.markets.get(symbol);
           const sf = m && ins.refPrice ? detectSplitFactor(ins.refPrice, m.price).factor : 1;
           this.mainChart?.setFundamentalContext({
             ticker: ins.ticker,
             ttmEps: Number.isFinite(ins.ttmEps) ? ins.ttmEps / sf : null,
             forwardEps: Number.isFinite(ins.forwardEps) ? ins.forwardEps / sf : null,
+            epsHistory: hasHistory
+              ? ins.epsHistory.map((pt) => ({ t: pt.t, eps: pt.eps / sf, date: pt.date || '' }))
+              : [],
           });
+        } else {
+          this.mainChart?.setFundamentalContext(null);
         }
         this.renderInsights(null);
       } catch (err) {

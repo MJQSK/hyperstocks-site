@@ -488,7 +488,8 @@
       this.atr = [];
       this.obv = [];
       this.peSeries = [];
-      this.fundamentalContext = null; // { ttmEps, forwardEps, ticker }
+      this.peEpsSeries = [];
+      this.fundamentalContext = null; // { ttmEps, forwardEps, ticker, epsHistory }
 
       this.interval = '15m';
       this.chartType = 'candles';
@@ -1031,11 +1032,45 @@
       this.stoch = computeStoch(this.rawCandles, 14, 3);
       this.atr = computeATR(this.rawCandles, 14);
       this.obv = computeOBV(this.rawCandles);
-      const ttmEps = this.fundamentalContext?.ttmEps;
-      this.peSeries =
-        ttmEps && ttmEps > 0
-          ? closes.map((p) => (Number.isFinite(p) ? p / ttmEps : null))
-          : new Array(closes.length).fill(null);
+      const epsHistory = Array.isArray(this.fundamentalContext?.epsHistory)
+        ? this.fundamentalContext.epsHistory
+        : [];
+      const fallbackTtmEps = this.fundamentalContext?.ttmEps;
+      this.peSeries = new Array(closes.length).fill(null);
+      this.peEpsSeries = new Array(closes.length).fill(null);
+
+      if (epsHistory.length > 0) {
+        let ptr = -1;
+        for (let i = 0; i < this.rawCandles.length; i++) {
+          const c = this.rawCandles[i];
+          const candleEnd = Number.isFinite(c?.T) && c.T > c.t ? c.T : c?.t;
+          if (!Number.isFinite(candleEnd)) continue;
+          while (ptr + 1 < epsHistory.length && epsHistory[ptr + 1].t <= candleEnd) {
+            ptr++;
+          }
+          if (ptr < 0) continue; // Never extrapolate future EPS backward before earliest real earnings period
+          const eps = epsHistory[ptr].eps;
+          if (!Number.isFinite(eps)) continue;
+          this.peEpsSeries[i] = eps;
+          const p = closes[i];
+          if (eps > 0.02 && Number.isFinite(p) && p > 0) {
+            this.peSeries[i] = p / eps;
+          }
+        }
+      } else if (Number.isFinite(fallbackTtmEps)) {
+        // Without multi-year history, only plot P/E on recent candles (last 180d) — never extrapolate years back
+        const recentCutoff = Date.now() - 180 * 86_400_000;
+        for (let i = 0; i < this.rawCandles.length; i++) {
+          const c = this.rawCandles[i];
+          const candleEnd = Number.isFinite(c?.T) && c.T > c.t ? c.T : c?.t;
+          if (!Number.isFinite(candleEnd) || candleEnd < recentCutoff) continue;
+          this.peEpsSeries[i] = fallbackTtmEps;
+          const p = closes[i];
+          if (fallbackTtmEps > 0.02 && Number.isFinite(p) && p > 0) {
+            this.peSeries[i] = p / fallbackTtmEps;
+          }
+        }
+      }
       if (this.compareSeries.length > 0) {
         this._alignCompareSeries();
       }
@@ -2702,38 +2737,59 @@
       ctx.lineTo(W, pane.top + 0.5);
       ctx.stroke();
 
-      let lo = Infinity;
-      let hi = -Infinity;
-      let sum = 0;
-      let cnt = 0;
+      const validVals = [];
+      let hasNegEps = false;
       for (let i = start; i <= end; i++) {
         const v = this.peSeries[i];
         if (v !== null && v !== undefined && Number.isFinite(v)) {
-          if (v < lo) lo = v;
-          if (v > hi) hi = v;
-          sum += v;
-          cnt++;
+          validVals.push(v);
+        } else if (Number.isFinite(this.peEpsSeries[i]) && this.peEpsSeries[i] <= 0.02) {
+          hasNegEps = true;
         }
       }
 
-      if (cnt === 0) {
+      if (validVals.length === 0) {
         ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillStyle = '#7c8ea6';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
-        ctx.fillText('P/E Ratio (Live): Earnings data unavailable for this asset', 10, pane.top + 6);
+        const lastIdx = this.hoveredIndex !== null ? this.hoveredIndex : this.rawCandles.length - 1;
+        const epsVal = this.peEpsSeries[lastIdx];
+        const msg = hasNegEps
+          ? `P/E Ratio: Negative TTM EPS (${Number.isFinite(epsVal) ? (epsVal < 0 ? '-$' + Math.abs(epsVal).toFixed(2) : '$' + epsVal.toFixed(2)) : 'N/M'}) in visible range`
+          : 'P/E Ratio: Historical earnings data unavailable for this asset';
+        ctx.fillText(msg, 10, pane.top + 6);
         ctx.restore();
         return;
       }
 
-      const avgPe = sum / cnt;
+      const sortedVals = validVals.slice().sort((a, b) => a - b);
+      const rawLo = sortedVals[0];
+      const rawHi = sortedVals[sortedVals.length - 1];
+      const medPe = sortedVals[Math.floor(sortedVals.length / 2)];
+      // Guard Y-axis & Avg against near-zero breakeven EPS spikes (e.g. $0.05 EPS causing 2000x P/E)
+      const extremeCap = rawHi > 200 && medPe < 120 ? Math.max(medPe * 3.2, sortedVals[Math.floor(sortedVals.length * 0.94)]) : rawHi;
+      const hi = Math.min(rawHi, extremeCap);
+      const lo = rawLo;
+      let avgSum = 0;
+      let avgCnt = 0;
+      for (const v of validVals) {
+        if (v <= extremeCap * 1.15) {
+          avgSum += v;
+          avgCnt++;
+        }
+      }
+      const avgPe = avgCnt > 0 ? avgSum / avgCnt : medPe;
       const pad = Math.max((hi - lo) * 0.18, 0.5);
       const yMin = Math.max(0, lo - pad);
       const yMax = hi + pad;
       const padT = 16;
       const padB = 8;
       const h = pane.height - padT - padB;
-      const valToY = (v) => pane.top + padT + h * (1 - (v - yMin) / Math.max(1e-6, yMax - yMin));
+      const valToY = (v) => {
+        const clamped = Math.min(v, yMax);
+        return pane.top + padT + h * (1 - (clamped - yMin) / Math.max(1e-6, yMax - yMin));
+      };
 
       // Average P/E dashed reference line
       const avgY = Math.round(valToY(avgPe)) + 0.5;
@@ -2750,50 +2806,72 @@
       ctx.fillStyle = '#7c8ea6';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`${hi.toFixed(1)}x`, plotW + 7, valToY(hi));
+      const hiLabel = hi < rawHi ? `${hi.toFixed(0)}x+` : `${hi.toFixed(1)}x`;
+      ctx.fillText(hiLabel, plotW + 7, valToY(hi));
       ctx.fillText(`${lo.toFixed(1)}x`, plotW + 7, valToY(lo));
 
       ctx.beginPath();
       ctx.rect(0, pane.top, plotW, pane.height);
       ctx.clip();
 
-      // Area fill + glowing P/E curve
-      ctx.strokeStyle = '#50e3c2';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      let started = false;
-      let firstX = 0;
-      let lastX = 0;
+      // Area fill + glowing P/E curve broken cleanly into contiguous segments (no fake bridge across negative-EPS or pre-data gaps)
+      const grad = ctx.createLinearGradient(0, pane.top, 0, pane.bottom);
+      grad.addColorStop(0, 'rgba(80, 227, 194, 0.22)');
+      grad.addColorStop(1, 'rgba(80, 227, 194, 0.0)');
+
+      const flushSegment = (pts) => {
+        if (pts.length === 0) return;
+        ctx.strokeStyle = '#50e3c2';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        for (let k = 0; k < pts.length; k++) {
+          if (k === 0) ctx.moveTo(pts[k].x, pts[k].y);
+          else ctx.lineTo(pts[k].x, pts[k].y);
+        }
+        ctx.stroke();
+        if (pts.length >= 2) {
+          ctx.lineTo(pts[pts.length - 1].x, pane.bottom);
+          ctx.lineTo(pts[0].x, pane.bottom);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+        }
+      };
+
+      let seg = [];
       for (let i = start; i <= end; i++) {
         const v = this.peSeries[i];
-        if (v == null) continue;
-        const x = this._indexToX(i);
-        const y = valToY(v);
-        if (!started) { ctx.moveTo(x, y); firstX = x; started = true; }
-        else ctx.lineTo(x, y);
-        lastX = x;
+        if (v == null || !Number.isFinite(v)) {
+          flushSegment(seg);
+          seg = [];
+          continue;
+        }
+        seg.push({ x: this._indexToX(i), y: valToY(v) });
       }
-      ctx.stroke();
-      if (started) {
-        ctx.lineTo(lastX, pane.bottom);
-        ctx.lineTo(firstX, pane.bottom);
-        ctx.closePath();
-        const grad = ctx.createLinearGradient(0, pane.top, 0, pane.bottom);
-        grad.addColorStop(0, 'rgba(80, 227, 194, 0.22)');
-        grad.addColorStop(1, 'rgba(80, 227, 194, 0.0)');
-        ctx.fillStyle = grad;
-        ctx.fill();
-      }
+      flushSegment(seg);
 
       const idx = this.hoveredIndex !== null ? this.hoveredIndex : this.rawCandles.length - 1;
+      const isLiveEdge = this.hoveredIndex === null || idx === this.rawCandles.length - 1;
       const curPe = this.peSeries[idx];
-      const eps = this.fundamentalContext?.ttmEps;
+      const curEps = this.peEpsSeries[idx];
+      const fmtEps = Number.isFinite(curEps)
+        ? (curEps < 0 ? `-$${Math.abs(curEps).toFixed(2)}` : `$${curEps.toFixed(2)}`)
+        : '—';
+      let prefix = 'Live P/E';
+      if (!isLiveEdge && this.rawCandles[idx]?.t) {
+        const d = new Date(this.rawCandles[idx].t);
+        const mos = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        prefix = `P/E (${mos[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(-2)})`;
+      }
+      const peValTxt = curPe != null
+        ? `${curPe.toFixed(2)}x`
+        : (Number.isFinite(curEps) && curEps <= 0.02 ? 'N/M' : '—');
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillStyle = '#50e3c2';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
       ctx.fillText(
-        `Live P/E  ${curPe != null ? curPe.toFixed(2) + 'x' : '—'}   Avg ${avgPe.toFixed(1)}x   (TTM EPS $${eps ? eps.toFixed(2) : '—'})`,
+        `${prefix}  ${peValTxt}   Avg ${avgPe.toFixed(1)}x   (TTM EPS ${fmtEps})`,
         10,
         pane.top + 4
       );
