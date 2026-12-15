@@ -4455,14 +4455,20 @@
       const dpr = window.devicePixelRatio || 1;
       const layoutH = canvas.parentElement ? canvas.parentElement.clientHeight : 104;
       const layoutW = canvas.parentElement ? canvas.parentElement.clientWidth : 240;
-      const maxByW = layoutW > 140 ? Math.floor(layoutW * 0.36) : 92;
-      const size = Math.max(74, Math.min(104, layoutH > 40 ? layoutH - 6 : 92, maxByW));
-      if (canvas.width !== Math.round(size * dpr)) {
-        canvas.width = Math.round(size * dpr);
-        canvas.height = Math.round(size * dpr);
-        canvas.style.width = `${size}px`;
-        canvas.style.height = `${size}px`;
+      const isStacked = layoutW > 0 && layoutW < 210;
+      const maxByW = isStacked
+        ? Math.min(96, Math.floor(layoutW * 0.52))
+        : (layoutW > 140 ? Math.max(64, Math.min(100, layoutW - 134, Math.floor(layoutW * 0.36))) : 72);
+      const maxByH = layoutH > 40 ? (isStacked ? Math.floor(layoutH * 0.48) : layoutH - 6) : 86;
+      const size = Math.max(64, Math.min(100, maxByH, maxByW));
+      const targetPx = Math.round(size * dpr);
+      if (canvas.width !== targetPx || canvas.height !== targetPx) {
+        canvas.width = targetPx;
+        canvas.height = targetPx;
       }
+      canvas.style.width = `${size}px`;
+      canvas.style.height = `${size}px`;
+
       const ctx = canvas.getContext('2d');
       ctx.save();
       ctx.scale(dpr, dpr);
@@ -4470,8 +4476,9 @@
 
       const cx = size / 2;
       const cy = size / 2;
-      const lw = Math.max(12, Math.round(size * 0.115));
-      const r = Math.max(28, size / 2 - lw / 2 - 4);
+      const lw = Math.max(8, Math.round(size * 0.11));
+      const r = Math.max(22, size / 2 - lw / 2 - 2);
+      const innerDiam = Math.max(24, (r - lw / 2) * 2 - 6);
 
       if (stats.items.length === 0 || stats.totalValue <= 0) {
         ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
@@ -4480,7 +4487,8 @@
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
         ctx.stroke();
         ctx.fillStyle = '#5a6c85';
-        ctx.font = '600 11px -apple-system, sans-serif';
+        let emptyFont = Math.min(11, Math.max(8, Math.floor(innerDiam * 0.18)));
+        ctx.font = `600 ${emptyFont}px -apple-system, sans-serif`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText('No Holdings', cx, cy);
@@ -4509,24 +4517,45 @@
           <div class="legend-item">
             <span class="legend-left">
               <span class="legend-swatch" style="background:${col}"></span>
-              <strong>${it.ticker}</strong>
-              <span class="dex-badge ${this._dexBadgeClass(it.dex)}">${it.dex}</span>
+              <strong>${escHtml(it.ticker)}</strong>
+              <span class="dex-badge ${this._dexBadgeClass(it.dex)}">${escHtml(it.dex)}</span>
             </span>
-            <span class="legend-val">${it.weight.toFixed(1)}% · $${formatCompact(it.marketValue)}</span>
+            <span class="legend-val">
+              <span class="legend-pct">${it.weight.toFixed(1)}%</span><span class="legend-dot-sep"> · </span><span class="legend-usd">$${formatCompact(it.marketValue)}</span>
+            </span>
           </div>
         `);
       });
 
-      const valFontPx = size < 115 ? 11 : 12.5;
-      const subFontPx = size < 115 ? 8.5 : 9.5;
-      ctx.fillStyle = '#eef2f7';
-      ctx.font = `700 ${valFontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      // Dynamically fit center total + position count strictly inside inner hole diameter
+      const valText = `$${formatCompact(stats.totalValue)}`;
+      let valFontPx = Math.min(12.5, Math.max(8, size * 0.13));
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`$${formatCompact(stats.totalValue)}`, cx, cy - 5);
+      ctx.font = `700 ${valFontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      while (valFontPx > 7.5 && ctx.measureText(valText).width > innerDiam) {
+        valFontPx -= 0.5;
+        ctx.font = `700 ${valFontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      }
+
+      let subText = `${sorted.length} ${sorted.length === 1 ? 'POSITION' : 'POSITIONS'}`;
+      let subFontPx = Math.min(8.5, Math.max(6.5, size * 0.085));
+      ctx.font = `600 ${subFontPx}px -apple-system, sans-serif`;
+      if (ctx.measureText(subText).width > innerDiam) {
+        subText = `${sorted.length} POS`;
+        while (subFontPx > 6.5 && ctx.measureText(subText).width > innerDiam) {
+          subFontPx -= 0.5;
+          ctx.font = `600 ${subFontPx}px -apple-system, sans-serif`;
+        }
+      }
+
+      const lineGap = Math.max(5.5, valFontPx * 0.58);
+      ctx.fillStyle = '#eef2f7';
+      ctx.font = `700 ${valFontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.fillText(valText, cx, cy - lineGap * 0.58);
       ctx.fillStyle = '#7c8ea6';
       ctx.font = `600 ${subFontPx}px -apple-system, sans-serif`;
-      ctx.fillText(`${sorted.length} ${sorted.length === 1 ? 'POSITION' : 'POSITIONS'}`, cx, cy + 9);
+      ctx.fillText(subText, cx, cy + lineGap * 0.78);
 
       ctx.restore();
       this.el.pfDonutLegend.innerHTML = legendHtml.join('');

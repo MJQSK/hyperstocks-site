@@ -1480,7 +1480,7 @@ body.platform-web .ios-device-btn {
   flex: 1 1 0;
   min-height: clamp(230px, 38vh, 320px);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(216px, 22vw, 276px);
+  grid-template-columns: minmax(0, 1fr) clamp(236px, 23vw, 304px);
   gap: 7px;
 }
 
@@ -1498,6 +1498,7 @@ body.platform-web .ios-device-btn {
   flex-direction: column;
   padding: 7px 10px;
   overflow: hidden;
+  container-type: inline-size;
 }
 
 .pf-side-card .pf-card-header {
@@ -1529,12 +1530,13 @@ body.platform-web .ios-device-btn {
 
 .pf-side-card .legend-item {
   font-size: 10.5px;
-  gap: 5px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .pf-side-card .legend-left {
+  flex: 0 0 auto;
   gap: 5px;
-  overflow: hidden;
   white-space: nowrap;
 }
 
@@ -1543,18 +1545,66 @@ body.platform-web .ios-device-btn {
 }
 
 .pf-side-card .legend-left strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pf-side-card .legend-swatch {
   width: 7px;
   height: 7px;
+  flex-shrink: 0;
 }
 
 .pf-side-card .legend-val {
   font-size: 10px;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.pf-side-card .legend-usd {
+  color: var(--text-muted);
+}
+
+@container (max-width: 266px) {
+  .pf-side-card .donut-layout {
+    gap: 7px;
+  }
+  .pf-side-card .legend-item {
+    align-items: center;
+    gap: 4px;
+  }
+  .pf-side-card .legend-val {
+    flex-direction: column;
+    align-items: flex-end;
+    line-height: 1.15;
+    font-size: 9.5px;
+  }
+  .pf-side-card .legend-dot-sep {
+    display: none;
+  }
+  .pf-side-card .legend-usd {
+    font-size: 8.8px;
+  }
+}
+
+@container (max-width: 205px) {
+  .pf-side-card .donut-layout {
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .pf-side-card .donut-legend {
+    width: 100%;
+  }
+  .pf-side-card .legend-val {
+    flex-direction: row;
+    gap: 0;
+  }
+  .pf-side-card .legend-dot-sep {
+    display: inline;
+  }
 }
 
 .pf-side-card .pnl-bars {
