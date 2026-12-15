@@ -4607,12 +4607,12 @@
           const sTot = it.posTotalPct >= 0 ? '+' : '';
           return `
             <tr data-symbol="${escHtml(it.symbol)}" data-id="${escHtml(it.id)}">
-              <td>
-                <div style="display:flex;align-items:center;gap:6px">
+              <td class="holding-asset-cell">
+                <div style="display:flex;align-items:center;gap:6px;white-space:nowrap">
                   <strong>${escHtml(it.ticker)}</strong>
                   <span class="dex-badge ${this._dexBadgeClass(it.dex)}">${escHtml(it.dex)}</span>
                 </div>
-                <div style="font-size:10.5px;color:var(--text-muted)">${escHtml(it.note || it.companyName || '')}</div>
+                <div class="holding-note" title="${escHtml(it.note || it.companyName || '')}">${escHtml(it.note || it.companyName || '')}</div>
               </td>
               <td><span class="side-pill ${it.side}">${it.side}</span></td>
               <td class="num">${it.qty.toLocaleString('en-US', { maximumFractionDigits: 4 })}</td>

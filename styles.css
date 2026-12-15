@@ -99,7 +99,7 @@ body.platform-web .ios-device-btn {
 }
 
 .titlebar-left {
-  flex-shrink: 1;
+  flex-shrink: 0;
 }
 
 /* Always-visible Live Portfolio Banner in Titlebar */
@@ -198,11 +198,14 @@ body.platform-web .ios-device-btn {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .brand-icon {
   width: 20px;
   height: 20px;
+  flex-shrink: 0;
 }
 
 .brand-name {
@@ -210,13 +213,15 @@ body.platform-web .ios-device-btn {
   font-size: 14px;
   letter-spacing: -0.02em;
   color: var(--text-primary);
+  white-space: nowrap;
 }
 
 .status-pill {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px;
+  height: 24px;
+  padding: 0 9px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
@@ -224,6 +229,8 @@ body.platform-web .ios-device-btn {
   background: rgba(148, 163, 184, 0.08);
   color: var(--text-secondary);
   border: 1px solid var(--border);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-dot {
@@ -231,6 +238,7 @@ body.platform-web .ios-device-btn {
   height: 7px;
   border-radius: 50%;
   background: var(--amber);
+  flex-shrink: 0;
 }
 
 .status-pill.connected {
@@ -260,6 +268,8 @@ body.platform-web .ios-device-btn {
   padding: 3px 8px;
   border-radius: 6px;
   background: rgba(148, 163, 184, 0.06);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .segmented {
@@ -1523,7 +1533,18 @@ body.platform-web .ios-device-btn {
 }
 
 .pf-side-card .legend-left {
-  gap: 4px;
+  gap: 5px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.pf-side-card .legend-left .dex-badge {
+  display: none;
+}
+
+.pf-side-card .legend-left strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pf-side-card .legend-swatch {
@@ -1601,13 +1622,14 @@ body.platform-web .ios-device-btn {
   top: 0;
   z-index: 2;
   background: var(--bg-panel);
-  padding: 5px 7px;
+  padding: 5px 6px;
   box-shadow: 0 1px 0 var(--border);
+  white-space: nowrap;
 }
 
 .pf-holdings-scroll .holdings-table td {
-  padding: 5px 7px;
-  height: 39px;
+  padding: 5px 6px;
+  height: 40px;
 }
 
 @media (max-width: 1000px) {
@@ -1833,14 +1855,37 @@ body.platform-web .ios-device-btn {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--text-muted);
-  padding: 7px 8px;
+  padding: 7px 6px;
   border-bottom: 1px solid var(--border);
+  white-space: nowrap;
 }
 
 .holdings-table th.num,
 .holdings-table td.num {
   text-align: right;
   font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.holdings-table td.num > div {
+  white-space: nowrap;
+  line-height: 1.25;
+}
+
+.holding-asset-cell {
+  min-width: 110px;
+  max-width: clamp(120px, 16vw, 220px);
+}
+
+.holding-note {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  max-width: clamp(110px, 15vw, 210px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.3;
+  margin-top: 1px;
 }
 
 .holdings-table tbody tr {
@@ -1854,16 +1899,18 @@ body.platform-web .ios-device-btn {
 }
 
 .holdings-table td {
-  padding: 9px 8px;
+  padding: 7px 6px;
   vertical-align: middle;
 }
 
 .side-pill {
+  display: inline-block;
   font-size: 10px;
   font-weight: 700;
   text-transform: uppercase;
   padding: 2px 6px;
   border-radius: 4px;
+  white-space: nowrap;
 }
 
 .side-pill.long { background: var(--bull-bg); color: var(--bull); }
@@ -1872,8 +1919,9 @@ body.platform-web .ios-device-btn {
 .weight-cell {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   justify-content: flex-end;
+  white-space: nowrap;
 }
 
 .weight-mini-bar {
@@ -4242,18 +4290,53 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
   max-width: 100%;
 }
 
-@media (max-width: 1240px) {
+@media (max-width: 1540px) {
   #marketCountPill {
     display: none;
   }
+}
+
+@media (max-width: 1380px) {
   .portfolio-banner {
     gap: 8px;
     padding: 3px 9px;
   }
+  .portfolio-banner > :nth-child(4),
+  .portfolio-banner > :nth-child(5) {
+    display: none;
+  }
+  .weight-mini-bar {
+    display: none;
+  }
+}
+
+@media (max-width: 1280px) {
   .portfolio-banner > :nth-child(2),
   .portfolio-banner > :nth-child(3) {
     display: none;
   }
+  .holdings-table {
+    font-size: 11px;
+  }
+  .pf-holdings-scroll .holdings-table thead th,
+  .pf-holdings-scroll .holdings-table td {
+    padding: 4px 5px;
+  }
+  .holding-asset-cell {
+    min-width: 92px;
+    max-width: 135px;
+  }
+  .holding-note {
+    max-width: 128px;
+  }
+  .tbl-action-btn {
+    padding: 2px 5px;
+    font-size: 10px;
+    margin-left: 2px;
+  }
+}
+
+@media (max-width: 1240px) {
   .asset-header {
     padding: 8px 12px;
     gap: 8px 12px;
@@ -4288,6 +4371,10 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
     padding: 4px 7px;
     font-size: 11px;
   }
+  .status-pill {
+    padding: 0 7px;
+    font-size: 10.5px;
+  }
   .pf-main-grid {
     grid-template-columns: 1fr;
     min-height: 410px;
@@ -4303,6 +4390,9 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
 }
 
 @media (max-width: 960px) {
+  .brand-name {
+    display: none;
+  }
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -4324,12 +4414,14 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
 }
 
 @media (max-width: 860px) {
-  .brand-name,
   #wsStatusText {
     display: none;
   }
   .status-pill {
-    padding: 5px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    justify-content: center;
   }
   .portfolio-banner .pb-label {
     display: none;
