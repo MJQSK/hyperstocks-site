@@ -489,7 +489,12 @@
       this.obv = [];
       this.peSeries = [];
       this.peEpsSeries = [];
-      this.fundamentalContext = null; // { ttmEps, forwardEps, ticker, epsHistory }
+      this.psSeries = [];
+      this.psRevSeries = [];
+      this.pbSeries = [];
+      this.pbBookSeries = [];
+      this.fundamentalContext = null; // { ttmEps, forwardEps, ttmRevPerShare, bookPerShare, ticker, epsHistory, revPsHistory, bvPsHistory }
+      this.fundamentalLoading = false;
 
       this.interval = '15m';
       this.chartType = 'candles';
@@ -507,6 +512,8 @@
         vpvr: false,
         volume: true,
         pe: false,
+        ps: false,
+        pb: false,
         rsi: false,
         macd: false,
         stoch: false,
@@ -630,7 +637,13 @@
       this.magnetMode = Boolean(enabled);
     }
 
+    setFundamentalLoading(loading) {
+      this.fundamentalLoading = Boolean(loading);
+      this.requestDraw();
+    }
+
     setFundamentalContext(ctx) {
+      this.fundamentalLoading = false;
       this.fundamentalContext = ctx || null;
       this._recomputeDerived();
       if (this.hoveredIndex === null) this._emitHover(null);
@@ -1032,45 +1045,56 @@
       this.stoch = computeStoch(this.rawCandles, 14, 3);
       this.atr = computeATR(this.rawCandles, 14);
       this.obv = computeOBV(this.rawCandles);
-      const epsHistory = Array.isArray(this.fundamentalContext?.epsHistory)
-        ? this.fundamentalContext.epsHistory
-        : [];
-      const fallbackTtmEps = this.fundamentalContext?.ttmEps;
-      this.peSeries = new Array(closes.length).fill(null);
-      this.peEpsSeries = new Array(closes.length).fill(null);
+      const buildRatioSeries = (history, valKey, fallbackVal, minPositive) => {
+        const ratioSeries = new Array(closes.length).fill(null);
+        const denomSeries = new Array(closes.length).fill(null);
+        const hist = Array.isArray(history) ? history : [];
+        if (hist.length > 0) {
+          let ptr = -1;
+          for (let i = 0; i < this.rawCandles.length; i++) {
+            const c = this.rawCandles[i];
+            const candleEnd = Number.isFinite(c?.T) && c.T > c.t ? c.T : c?.t;
+            if (!Number.isFinite(candleEnd)) continue;
+            while (ptr + 1 < hist.length && hist[ptr + 1].t <= candleEnd) {
+              ptr++;
+            }
+            if (ptr < 0) continue; // Never extrapolate future fundamentals backward before earliest real filing
+            const dv = hist[ptr][valKey];
+            if (!Number.isFinite(dv)) continue;
+            denomSeries[i] = dv;
+            const p = closes[i];
+            if (dv > minPositive && Number.isFinite(p) && p > 0) {
+              ratioSeries[i] = p / dv;
+            }
+          }
+        } else if (Number.isFinite(fallbackVal)) {
+          // Without multi-year history, only plot on recent candles (last 180d) — never extrapolate years back
+          const recentCutoff = Date.now() - 180 * 86_400_000;
+          for (let i = 0; i < this.rawCandles.length; i++) {
+            const c = this.rawCandles[i];
+            const candleEnd = Number.isFinite(c?.T) && c.T > c.t ? c.T : c?.t;
+            if (!Number.isFinite(candleEnd) || candleEnd < recentCutoff) continue;
+            denomSeries[i] = fallbackVal;
+            const p = closes[i];
+            if (fallbackVal > minPositive && Number.isFinite(p) && p > 0) {
+              ratioSeries[i] = p / fallbackVal;
+            }
+          }
+        }
+        return { ratioSeries, denomSeries };
+      };
 
-      if (epsHistory.length > 0) {
-        let ptr = -1;
-        for (let i = 0; i < this.rawCandles.length; i++) {
-          const c = this.rawCandles[i];
-          const candleEnd = Number.isFinite(c?.T) && c.T > c.t ? c.T : c?.t;
-          if (!Number.isFinite(candleEnd)) continue;
-          while (ptr + 1 < epsHistory.length && epsHistory[ptr + 1].t <= candleEnd) {
-            ptr++;
-          }
-          if (ptr < 0) continue; // Never extrapolate future EPS backward before earliest real earnings period
-          const eps = epsHistory[ptr].eps;
-          if (!Number.isFinite(eps)) continue;
-          this.peEpsSeries[i] = eps;
-          const p = closes[i];
-          if (eps > 0.02 && Number.isFinite(p) && p > 0) {
-            this.peSeries[i] = p / eps;
-          }
-        }
-      } else if (Number.isFinite(fallbackTtmEps)) {
-        // Without multi-year history, only plot P/E on recent candles (last 180d) — never extrapolate years back
-        const recentCutoff = Date.now() - 180 * 86_400_000;
-        for (let i = 0; i < this.rawCandles.length; i++) {
-          const c = this.rawCandles[i];
-          const candleEnd = Number.isFinite(c?.T) && c.T > c.t ? c.T : c?.t;
-          if (!Number.isFinite(candleEnd) || candleEnd < recentCutoff) continue;
-          this.peEpsSeries[i] = fallbackTtmEps;
-          const p = closes[i];
-          if (fallbackTtmEps > 0.02 && Number.isFinite(p) && p > 0) {
-            this.peSeries[i] = p / fallbackTtmEps;
-          }
-        }
-      }
+      const peRes = buildRatioSeries(this.fundamentalContext?.epsHistory, 'eps', this.fundamentalContext?.ttmEps, 0.02);
+      this.peSeries = peRes.ratioSeries;
+      this.peEpsSeries = peRes.denomSeries;
+
+      const psRes = buildRatioSeries(this.fundamentalContext?.revPsHistory, 'revPs', this.fundamentalContext?.ttmRevPerShare, 0.005);
+      this.psSeries = psRes.ratioSeries;
+      this.psRevSeries = psRes.denomSeries;
+
+      const pbRes = buildRatioSeries(this.fundamentalContext?.bvPsHistory, 'bvPs', this.fundamentalContext?.bookPerShare, 0.005);
+      this.pbSeries = pbRes.ratioSeries;
+      this.pbBookSeries = pbRes.denomSeries;
       if (this.compareSeries.length > 0) {
         this._alignCompareSeries();
       }
@@ -1079,11 +1103,11 @@
     // Dynamic pane layout (main price plot + stacked synchronized oscillator / valuation sub-panes)
     _layoutPanes() {
       const totalAvail = Math.max(80, this.height - this.timeAxisHeight - this.topPad);
-      const subOrder = ['pe', 'rsi', 'macd', 'stoch', 'atr', 'obv'];
+      const subOrder = ['pe', 'ps', 'pb', 'rsi', 'macd', 'stoch', 'atr', 'obv'];
       const activeSubs = (this.compact || this.compareSeries.length > 0) ? [] : subOrder.filter((k) => Boolean(this.indicators[k]));
       const subCount = activeSubs.length;
-      const maxSubShare = subCount >= 3 ? 0.48 : subCount === 2 ? 0.38 : 0.22;
-      const subH = subCount > 0 ? Math.max(58, Math.min(104, Math.floor((totalAvail * maxSubShare) / subCount))) : 0;
+      const maxSubShare = subCount >= 4 ? 0.56 : subCount === 3 ? 0.50 : subCount === 2 ? 0.38 : 0.22;
+      const subH = subCount > 0 ? Math.max(54, Math.min(104, Math.floor((totalAvail * maxSubShare) / subCount))) : 0;
       const mainH = Math.max(100, totalAvail - subCount * subH);
 
       const mainTop = this.topPad;
@@ -1101,6 +1125,8 @@
         mainHeight: mainH,
         mainBottom,
         pePane: subPanes.pe || null,
+        psPane: subPanes.ps || null,
+        pbPane: subPanes.pb || null,
         rsiPane: subPanes.rsi || null,
         macdPane: subPanes.macd || null,
         stochPane: subPanes.stoch || null,
@@ -1336,6 +1362,8 @@
         sma200: this.sma200[idx],
         vwap: this.vwap[idx],
         pe: this.peSeries[idx],
+        ps: this.psSeries[idx],
+        pb: this.pbSeries[idx],
         rsi: this.rsi[idx],
         macd: this.macd.macd[idx],
         macdSignal: this.macd.signal[idx],
@@ -2340,6 +2368,12 @@
       if (panes.pePane) {
         this._drawPePane(ctx, panes.pePane, start, end, plotW, W);
       }
+      if (panes.psPane) {
+        this._drawPsPane(ctx, panes.psPane, start, end, plotW, W);
+      }
+      if (panes.pbPane) {
+        this._drawPbPane(ctx, panes.pbPane, start, end, plotW, W);
+      }
       if (panes.rsiPane) {
         this._drawRsiPane(ctx, panes.rsiPane, start, end, plotW, W);
       }
@@ -2728,7 +2762,18 @@
       }
     }
 
-    _drawPePane(ctx, pane, start, end, plotW, W) {
+    _drawValuationPane(ctx, pane, start, end, plotW, W, cfg) {
+      const {
+        ratioSeries,
+        denomSeries,
+        label,
+        denomLabel,
+        color,
+        fillRgb,
+        minPositive,
+        negNoun,
+        unavailMsg,
+      } = cfg;
       ctx.save();
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.20)';
       ctx.lineWidth = 1;
@@ -2738,13 +2783,13 @@
       ctx.stroke();
 
       const validVals = [];
-      let hasNegEps = false;
+      let hasNonPos = false;
       for (let i = start; i <= end; i++) {
-        const v = this.peSeries[i];
+        const v = ratioSeries[i];
         if (v !== null && v !== undefined && Number.isFinite(v)) {
           validVals.push(v);
-        } else if (Number.isFinite(this.peEpsSeries[i]) && this.peEpsSeries[i] <= 0.02) {
-          hasNegEps = true;
+        } else if (Number.isFinite(denomSeries[i]) && denomSeries[i] <= minPositive) {
+          hasNonPos = true;
         }
       }
 
@@ -2754,10 +2799,15 @@
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
         const lastIdx = this.hoveredIndex !== null ? this.hoveredIndex : this.rawCandles.length - 1;
-        const epsVal = this.peEpsSeries[lastIdx];
-        const msg = hasNegEps
-          ? `P/E Ratio: Negative TTM EPS (${Number.isFinite(epsVal) ? (epsVal < 0 ? '-$' + Math.abs(epsVal).toFixed(2) : '$' + epsVal.toFixed(2)) : 'N/M'}) in visible range`
-          : 'P/E Ratio: Historical earnings data unavailable for this asset';
+        const dVal = denomSeries[lastIdx];
+        const fmtD = Number.isFinite(dVal)
+          ? (dVal < 0 ? `-$${Math.abs(dVal).toFixed(2)}` : `$${dVal.toFixed(2)}`)
+          : 'N/M';
+        const msg = this.fundamentalLoading
+          ? `${label} Ratio: Loading historical SEC filing data...`
+          : hasNonPos
+            ? `${label} Ratio: Negative ${negNoun} (${fmtD}) in visible range`
+            : unavailMsg;
         ctx.fillText(msg, 10, pane.top + 6);
         ctx.restore();
         return;
@@ -2766,9 +2816,9 @@
       const sortedVals = validVals.slice().sort((a, b) => a - b);
       const rawLo = sortedVals[0];
       const rawHi = sortedVals[sortedVals.length - 1];
-      const medPe = sortedVals[Math.floor(sortedVals.length / 2)];
-      // Guard Y-axis & Avg against near-zero breakeven EPS spikes (e.g. $0.05 EPS causing 2000x P/E)
-      const extremeCap = rawHi > 200 && medPe < 120 ? Math.max(medPe * 3.2, sortedVals[Math.floor(sortedVals.length * 0.94)]) : rawHi;
+      const medVal = sortedVals[Math.floor(sortedVals.length / 2)];
+      // Guard Y-axis & Avg against near-zero denominator spikes
+      const extremeCap = rawHi > 200 && medVal < 120 ? Math.max(medVal * 3.2, sortedVals[Math.floor(sortedVals.length * 0.94)]) : rawHi;
       const hi = Math.min(rawHi, extremeCap);
       const lo = rawLo;
       let avgSum = 0;
@@ -2779,8 +2829,8 @@
           avgCnt++;
         }
       }
-      const avgPe = avgCnt > 0 ? avgSum / avgCnt : medPe;
-      const pad = Math.max((hi - lo) * 0.18, 0.5);
+      const avgVal = avgCnt > 0 ? avgSum / avgCnt : medVal;
+      const pad = Math.max((hi - lo) * 0.18, hi < 5 ? 0.15 : 0.5);
       const yMin = Math.max(0, lo - pad);
       const yMax = hi + pad;
       const padT = 16;
@@ -2791,8 +2841,8 @@
         return pane.top + padT + h * (1 - (clamped - yMin) / Math.max(1e-6, yMax - yMin));
       };
 
-      // Average P/E dashed reference line
-      const avgY = Math.round(valToY(avgPe)) + 0.5;
+      // Average ratio dashed reference line
+      const avgY = Math.round(valToY(avgVal)) + 0.5;
       ctx.strokeStyle = 'rgba(251, 191, 36, 0.38)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -2806,22 +2856,23 @@
       ctx.fillStyle = '#7c8ea6';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      const hiLabel = hi < rawHi ? `${hi.toFixed(0)}x+` : `${hi.toFixed(1)}x`;
+      const tickDecimals = hi < 10 ? 2 : 1;
+      const hiLabel = hi < rawHi ? `${hi.toFixed(0)}x+` : `${hi.toFixed(tickDecimals)}x`;
       ctx.fillText(hiLabel, plotW + 7, valToY(hi));
-      ctx.fillText(`${lo.toFixed(1)}x`, plotW + 7, valToY(lo));
+      ctx.fillText(`${lo.toFixed(tickDecimals)}x`, plotW + 7, valToY(lo));
 
       ctx.beginPath();
       ctx.rect(0, pane.top, plotW, pane.height);
       ctx.clip();
 
-      // Area fill + glowing P/E curve broken cleanly into contiguous segments (no fake bridge across negative-EPS or pre-data gaps)
+      // Area fill + curve broken cleanly into contiguous segments (no fake bridge across negative or pre-data gaps)
       const grad = ctx.createLinearGradient(0, pane.top, 0, pane.bottom);
-      grad.addColorStop(0, 'rgba(80, 227, 194, 0.22)');
-      grad.addColorStop(1, 'rgba(80, 227, 194, 0.0)');
+      grad.addColorStop(0, `rgba(${fillRgb}, 0.22)`);
+      grad.addColorStop(1, `rgba(${fillRgb}, 0.0)`);
 
       const flushSegment = (pts) => {
         if (pts.length === 0) return;
-        ctx.strokeStyle = '#50e3c2';
+        ctx.strokeStyle = color;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         for (let k = 0; k < pts.length; k++) {
@@ -2840,7 +2891,7 @@
 
       let seg = [];
       for (let i = start; i <= end; i++) {
-        const v = this.peSeries[i];
+        const v = ratioSeries[i];
         if (v == null || !Number.isFinite(v)) {
           flushSegment(seg);
           seg = [];
@@ -2852,30 +2903,72 @@
 
       const idx = this.hoveredIndex !== null ? this.hoveredIndex : this.rawCandles.length - 1;
       const isLiveEdge = this.hoveredIndex === null || idx === this.rawCandles.length - 1;
-      const curPe = this.peSeries[idx];
-      const curEps = this.peEpsSeries[idx];
-      const fmtEps = Number.isFinite(curEps)
-        ? (curEps < 0 ? `-$${Math.abs(curEps).toFixed(2)}` : `$${curEps.toFixed(2)}`)
+      const curRatio = ratioSeries[idx];
+      const curDenom = denomSeries[idx];
+      const fmtDenom = Number.isFinite(curDenom)
+        ? (curDenom < 0 ? `-$${Math.abs(curDenom).toFixed(2)}` : `$${curDenom.toFixed(2)}`)
         : '—';
-      let prefix = 'Live P/E';
+      let prefix = `Live ${label}`;
       if (!isLiveEdge && this.rawCandles[idx]?.t) {
         const d = new Date(this.rawCandles[idx].t);
         const mos = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-        prefix = `P/E (${mos[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(-2)})`;
+        prefix = `${label} (${mos[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(-2)})`;
       }
-      const peValTxt = curPe != null
-        ? `${curPe.toFixed(2)}x`
-        : (Number.isFinite(curEps) && curEps <= 0.02 ? 'N/M' : '—');
+      const ratioTxt = curRatio != null
+        ? `${curRatio.toFixed(2)}x`
+        : (Number.isFinite(curDenom) && curDenom <= minPositive ? 'N/M' : '—');
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillStyle = '#50e3c2';
+      ctx.fillStyle = color;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
       ctx.fillText(
-        `${prefix}  ${peValTxt}   Avg ${avgPe.toFixed(1)}x   (TTM EPS ${fmtEps})`,
+        `${prefix}  ${ratioTxt}   Avg ${avgVal.toFixed(1)}x   (${denomLabel} ${fmtDenom})`,
         10,
         pane.top + 4
       );
       ctx.restore();
+    }
+
+    _drawPePane(ctx, pane, start, end, plotW, W) {
+      this._drawValuationPane(ctx, pane, start, end, plotW, W, {
+        ratioSeries: this.peSeries,
+        denomSeries: this.peEpsSeries,
+        label: 'P/E',
+        denomLabel: 'TTM EPS',
+        color: '#50e3c2',
+        fillRgb: '80, 227, 194',
+        minPositive: 0.02,
+        negNoun: 'TTM EPS',
+        unavailMsg: 'P/E Ratio: Historical earnings data unavailable for this asset',
+      });
+    }
+
+    _drawPsPane(ctx, pane, start, end, plotW, W) {
+      this._drawValuationPane(ctx, pane, start, end, plotW, W, {
+        ratioSeries: this.psSeries,
+        denomSeries: this.psRevSeries,
+        label: 'P/S',
+        denomLabel: 'TTM Sales/Sh',
+        color: '#38bdf8',
+        fillRgb: '56, 189, 248',
+        minPositive: 0.005,
+        negNoun: 'TTM Revenue/Share',
+        unavailMsg: 'P/S Ratio: Historical revenue data unavailable for this asset',
+      });
+    }
+
+    _drawPbPane(ctx, pane, start, end, plotW, W) {
+      this._drawValuationPane(ctx, pane, start, end, plotW, W, {
+        ratioSeries: this.pbSeries,
+        denomSeries: this.pbBookSeries,
+        label: 'P/B',
+        denomLabel: 'Book/Sh',
+        color: '#a78bfa',
+        fillRgb: '167, 139, 250',
+        minPositive: 0.005,
+        negNoun: 'Book Value/Share',
+        unavailMsg: 'P/B Ratio: Historical book value data unavailable for this asset',
+      });
     }
 
     _drawStochPane(ctx, pane, start, end, plotW, W) {

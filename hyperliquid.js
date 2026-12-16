@@ -2181,6 +2181,105 @@ const SEC_FX_APPROX = {
   'INR/shares': 0.0118,
 };
 
+const SEC_MONETARY_FX = {
+  USD: 1,
+  EUR: 1.10,
+  GBP: 1.27,
+  CAD: 0.72,
+  TWD: 0.031,
+  CNY: 0.138,
+  RMB: 0.138,
+  JPY: 0.0067,
+  CHF: 1.13,
+  AUD: 0.65,
+  HKD: 0.128,
+  BRL: 0.175,
+  KRW: 0.00072,
+  INR: 0.0118,
+};
+
+function pickSecMonetaryUnit(tagList) {
+  if (!Array.isArray(tagList) || tagList.length === 0) return null;
+  const stats = new Map(); // unit -> { count, maxEnd }
+  for (const item of tagList) {
+    const units = item && item.units;
+    if (!units || typeof units !== 'object') continue;
+    for (const [uk, uv] of Object.entries(units)) {
+      if (!Array.isArray(uv) || uv.length === 0) continue;
+      if (uk === 'shares' || uk === 'pure' || uk.includes('/')) continue;
+      let st = stats.get(uk);
+      if (!st) {
+        st = { count: 0, maxEnd: '' };
+        stats.set(uk, st);
+      }
+      st.count += uv.length;
+      for (const obs of uv) {
+        if (obs && typeof obs.end === 'string' && obs.end > st.maxEnd) st.maxEnd = obs.end;
+      }
+    }
+  }
+  const usd = stats.get('USD');
+  let bestOther = null;
+  let bestOtherSt = null;
+  for (const [uk, st] of stats.entries()) {
+    if (uk === 'USD') continue;
+    if (!bestOtherSt || st.count > bestOtherSt.count) {
+      bestOther = uk;
+      bestOtherSt = st;
+    }
+  }
+  if (usd && usd.count >= 4) {
+    if (!bestOtherSt || usd.maxEnd.slice(0, 4) >= bestOtherSt.maxEnd.slice(0, 4)) return 'USD';
+  }
+  if (bestOtherSt && bestOtherSt.count >= 4) return bestOther;
+  if (usd && usd.count > 0) return 'USD';
+  return bestOther;
+}
+
+function filterSecInstantObs(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  const obs = [];
+  for (const it of rawItems) {
+    if (!it) continue;
+    const { end, filed, val } = it;
+    const form = String(it.form || '');
+    if (!end || !filed || val === null || val === undefined) continue;
+    if (
+      !form.startsWith('10-Q') &&
+      !form.startsWith('10-K') &&
+      !form.startsWith('20-F') &&
+      !form.startsWith('6-K') &&
+      !form.startsWith('40-F')
+    ) {
+      continue;
+    }
+    const eMs = parseSecYmdMs(end);
+    const fMs = parseSecYmdMs(filed);
+    const v = Number(val);
+    if (!Number.isFinite(eMs) || !Number.isFinite(fMs) || !Number.isFinite(v)) continue;
+    obs.push({ end, eMs, fMs, filed, v, form });
+  }
+  return obs;
+}
+
+function removeSecScaleGlitches(sortedPoints, valKey) {
+  // Catch single-filing 1,000x / 1,000,000x XBRL unit typos that immediately revert
+  if (!Array.isArray(sortedPoints) || sortedPoints.length < 3) return sortedPoints || [];
+  const kept = [];
+  for (let i = 0; i < sortedPoints.length; i++) {
+    const cur = sortedPoints[i][valKey];
+    const prev = i > 0 ? sortedPoints[i - 1][valKey] : null;
+    const next = i < sortedPoints.length - 1 ? sortedPoints[i + 1][valKey] : null;
+    if (prev !== null && next !== null && prev > 0 && next > 0 && cur > 0) {
+      const ref = Math.sqrt(prev * next);
+      const r = cur / ref;
+      if (r > 120 || r < 1 / 120) continue;
+    }
+    kept.push(sortedPoints[i]);
+  }
+  return kept;
+}
+
 function parseSecYmdMs(ymd) {
   if (!ymd || typeof ymd !== 'string') return NaN;
   const parts = ymd.split('-');
@@ -2295,10 +2394,12 @@ function clusterSecSplitJumps(rawJumps) {
   return clusters;
 }
 
-// Compute split-adjusted historical rolling 4Q TTM EPS timeline directly from SEC EDGAR XBRL
-// companyconcept data, verified against weighted-average share counts, ADR ratios, and post-filing splits.
+// Compute split-adjusted historical rolling 4Q TTM EPS, TTM Revenue/Share (P/S), and MRQ Book Value/Share (P/B)
+// directly from SEC EDGAR XBRL companyfacts, verified against weighted-average shares, ADR ratios, and post-filing splits.
 function computeSecHistoricalTtmEps(secEps, opts = {}) {
-  if (!secEps || typeof secEps !== 'object') return { points: [], splits: [], unit: null, scale: 1 };
+  if (!secEps || typeof secEps !== 'object') {
+    return { points: [], revPsPoints: [], bvPsPoints: [], splits: [], unit: null, scale: 1 };
+  }
 
   const priPick = pickSecEpsUnitObs(secEps.epsDiluted);
   const fbPick = pickSecEpsUnitObs(secEps.epsBasic);
@@ -2314,7 +2415,6 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
 
   let obs = filterSecValidObs(epsPriRaw);
   const obsFb = filterSecValidObs(epsFbRaw);
-  if (!obs.length) return { points: [], splits: [], unit, scale: 1 };
 
   // Merge Basic EPS only for (start, end, filed) observations missing from Diluted EPS
   const priKeys = new Set(obs.map((x) => `${x.start}|${x.end}|${x.fMs}`));
@@ -2330,11 +2430,12 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
     const maxPlausible = Math.max(200, 120 * medAbs);
     obs = obs.filter((x) => Math.abs(x.v) <= maxPlausible);
   }
-  if (!obs.length) return { points: [], splits: [], unit, scale: 1 };
 
-  // Prepare share-count observations (prefer Diluted for split continuity; keep Basic for MarketCap ADS/post-split checks)
+  // Prepare share-count observations (prefer Diluted for split continuity; keep Basic for MarketCap ADS/post-split & per-share ratios)
   const shDilObsRaw = filterSecValidObs(secEps.sharesDiluted).filter((x) => x.v > 0);
   const shBasObsRaw = filterSecValidObs(secEps.sharesBasic).filter((x) => x.v > 0);
+  const shOutObsRaw = filterSecInstantObs(secEps.sharesOut).filter((x) => x.v > 0);
+  const shDeiObsRaw = filterSecInstantObs(secEps.sharesDei).filter((x) => x.v > 0);
   const filterShareGlitches = (arr) => {
     if (arr.length < 4) return arr;
     const vals = arr.map((x) => x.v).sort((a, b) => a - b);
@@ -2344,7 +2445,13 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
   };
   const shDilObs = filterShareGlitches(shDilObsRaw);
   const shBasObs = filterShareGlitches(shBasObsRaw);
+  const shOutObs = filterShareGlitches(shOutObsRaw);
+  const shDeiObs = filterShareGlitches(shDeiObsRaw);
   const shObs = shDilObs.length >= shBasObs.length ? shDilObs : shBasObs;
+
+  if (!obs.length && !Array.isArray(secEps.revList) && !Array.isArray(secEps.equityList)) {
+    return { points: [], revPsPoints: [], bvPsPoints: [], splits: [], unit, scale: 1 };
+  }
 
   // 1. Detect split jumps from weighted-average share counts (never negative / near zero)
   const shByPeriod = new Map();
@@ -2532,9 +2639,9 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
     }
   }
   points.sort((a, b) => a.t - b.t);
-  if (!points.length) return { points: [], splits: splitEvents.map((s) => s.desc), unit, scale: 1 };
 
   // 5. ADR ratio / Foreign currency / Post-filing split calibration against live Nasdaq share count & TTM EPS
+  const secSplitEvents = splitEvents.slice();
   const forms = new Set(obs.map((x) => x.form));
   const hasDomesticForm = Array.from(forms).some((f) => f.startsWith('10-K') || f.startsWith('10-Q'));
   const hasForeignForm = Array.from(forms).some((f) => f.startsWith('20-F') || f.startsWith('6-K'));
@@ -2544,19 +2651,27 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
     if (!arr.length) return null;
     let best = arr[0];
     for (const x of arr) {
-      if (x.eMs > best.eMs || (x.eMs === best.eMs && x.fMs > best.fMs)) best = x;
+      if (
+        x.eMs > best.eMs ||
+        (x.eMs === best.eMs && x.fMs > best.fMs) ||
+        (x.eMs === best.eMs && x.fMs === best.fMs && Number.isFinite(x.dur) && (!Number.isFinite(best.dur) || x.dur < best.dur))
+      ) {
+        best = x;
+      }
     }
     return best.v;
   };
   const latestBasicShares = pickLatestShares(shBasObs);
   const latestDilutedShares = pickLatestShares(shDilObs);
-  const latestSecShares = latestBasicShares || latestDilutedShares;
+  const latestOutShares = pickLatestShares(shOutObs) || pickLatestShares(shDeiObs);
+  const latestSecShares = latestBasicShares || latestDilutedShares || latestOutShares;
   const impliedShares = Number.isFinite(opts.impliedShares) && opts.impliedShares > 0 ? opts.impliedShares : null;
   const nasdaqTtmEps = Number.isFinite(opts.ttmEps) ? opts.ttmEps : null;
 
+  let adsMult = 1;
+  let postScale = 1;
   let scale = 1;
   if (isForeign || (unit && unit !== 'USD/shares')) {
-    let adsMult = 1;
     if (latestSecShares && impliedShares) {
       const rawAds = latestSecShares / impliedShares;
       for (const cand of [1, 2, 3, 4, 5, 6, 8, 10, 20, 50, 0.5, 0.25, 0.2, 0.1]) {
@@ -2574,7 +2689,7 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
   } else if (latestSecShares && impliedShares) {
     // Domestic US stock: detect a post-filing stock split that occurred AFTER the most recent 10-Q/10-K!
     const postRatio = impliedShares / latestSecShares;
-    const lastSecEps = points[points.length - 1].eps;
+    const lastSecEps = points.length > 0 ? points[points.length - 1].eps : null;
     if (postRatio >= 1.75) {
       let bestMult = null;
       let bestErr = 0.16;
@@ -2587,13 +2702,15 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
       }
       if (bestMult) {
         const epsOk =
+          lastSecEps === null ||
           nasdaqTtmEps === null ||
           Math.abs(nasdaqTtmEps) < 0.15 ||
           Math.abs(lastSecEps) < 0.15 ||
           nasdaqTtmEps * lastSecEps <= 0 ||
           lastSecEps / nasdaqTtmEps > 1.5;
         if (epsOk) {
-          scale = 1 / bestMult;
+          postScale = 1 / bestMult;
+          scale = postScale;
           splitEvents.push({ cutMs: Date.now(), ratio: bestMult, desc: `post:${bestMult}x` });
         }
       }
@@ -2610,20 +2727,22 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
       }
       if (bestMult) {
         const epsOk =
+          lastSecEps === null ||
           nasdaqTtmEps === null ||
           Math.abs(nasdaqTtmEps) < 0.15 ||
           Math.abs(lastSecEps) < 0.15 ||
           nasdaqTtmEps * lastSecEps <= 0 ||
           nasdaqTtmEps / lastSecEps > 1.5;
         if (epsOk) {
-          scale = bestMult;
+          postScale = bestMult;
+          scale = postScale;
           splitEvents.push({ cutMs: Date.now(), ratio: 1 / bestMult, desc: `post:1/${bestMult}x` });
         }
       }
     }
   }
 
-  if (scale !== 1) {
+  if (scale !== 1 && points.length > 0) {
     points = points.map((p) => ({ ...p, eps: p.eps * scale }));
   }
 
@@ -2632,9 +2751,9 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
 
   // 6. If Nasdaq has a fresher TTM EPS (e.g. annual-only 20-F ADRs like TSM, UMC, ASML, NU, BABA, NOK),
   // append today's official Nasdaq TTM EPS so Live P/E on the right edge stays up-to-the-minute!
-  const lastPt = points[points.length - 1];
   const latestQMs = Number.isFinite(opts.latestQEndMs) ? opts.latestQEndMs : Date.now();
-  if (nasdaqTtmEps !== null && Date.now() - lastPt.t > 135 * 86_400_000) {
+  if (points.length > 0 && nasdaqTtmEps !== null && Date.now() - points[points.length - 1].t > 135 * 86_400_000) {
+    const lastPt = points[points.length - 1];
     const anchorMs = Math.max(lastPt.t + 60 * 86_400_000, Math.min(latestQMs, Date.now()));
     points.push({
       t: anchorMs,
@@ -2644,7 +2763,308 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
     });
   }
 
-  return { points, splits: splitEvents.map((s) => s.desc), unit, scale };
+  // 7. Build split-adjusted consolidated share-count lookup (immune to dual-class CommonStockSharesOutstanding traps)
+  const buildSplitAdjShares = (rawArr, preferShortDur = false) => {
+    const byEnd = new Map();
+    for (const x of rawArr) {
+      let sp = 1;
+      for (const ev of secSplitEvents) {
+        if (x.fMs < ev.cutMs) sp *= ev.ratio;
+      }
+      const adj = x.v * sp;
+      if (!Number.isFinite(adj) || adj <= 0) continue;
+      const isQ = Number.isFinite(x.dur) && x.dur >= 70 && x.dur <= 115;
+      const prev = byEnd.get(x.eMs);
+      if (
+        !prev ||
+        (preferShortDur && isQ && !prev.isQ) ||
+        ((!preferShortDur || isQ === prev.isQ) && x.fMs >= prev.fMs)
+      ) {
+        byEnd.set(x.eMs, { t: x.eMs, shares: adj, fMs: x.fMs, isQ });
+      }
+    }
+    return removeSecScaleGlitches(
+      Array.from(byEnd.values()).sort((a, b) => a.t - b.t),
+      'shares'
+    );
+  };
+
+  const adjShBas = buildSplitAdjShares(shBasObs, true);
+  const adjShDil = buildSplitAdjShares(shDilObs, true);
+  const adjShOut = buildSplitAdjShares(shOutObs.length >= shDeiObs.length ? shOutObs : shDeiObs, false);
+  const primaryShares = adjShBas.length >= 2 ? adjShBas : (adjShDil.length >= 2 ? adjShDil : adjShOut);
+  const fallbackShares = adjShBas.length >= 2 ? adjShDil : adjShBas;
+
+  const findSharesAt = (arr, targetMs, maxDiffMs) => {
+    if (!arr.length) return null;
+    let best = null;
+    let bestDiff = Infinity;
+    for (const x of arr) {
+      const d = Math.abs(x.t - targetMs);
+      if (d < bestDiff) {
+        bestDiff = d;
+        best = x;
+      }
+    }
+    return best && bestDiff <= maxDiffMs ? best.shares : null;
+  };
+
+  const resolveSharesAt = (targetMs) => {
+    const exact1 = findSharesAt(primaryShares, targetMs, 20 * 86_400_000);
+    if (exact1) return exact1;
+    const exact2 = findSharesAt(fallbackShares, targetMs, 20 * 86_400_000);
+    if (exact2) return exact2;
+    const near1 = findSharesAt(primaryShares, targetMs, 200 * 86_400_000);
+    if (near1) return near1;
+    const near2 = findSharesAt(fallbackShares, targetMs, 200 * 86_400_000);
+    if (near2) return near2;
+    // Last-resort: instant sharesOut only if consistent with consolidated share scale (guards dual-class undercount)
+    const outSh = findSharesAt(adjShOut, targetMs, 200 * 86_400_000);
+    if (outSh) {
+      const refSh = primaryShares.length ? primaryShares[0].shares : null;
+      if (!refSh || (outSh / refSh > 0.4 && outSh / refSh < 2.5)) return outSh;
+    }
+    return findSharesAt(primaryShares, targetMs, 420 * 86_400_000) || findSharesAt(fallbackShares, targetMs, 420 * 86_400_000);
+  };
+
+  // 8. Build split-adjusted historical rolling 4Q TTM Revenue per Share (for P/S)
+  let revPsPoints = [];
+  const revList = Array.isArray(secEps.revList) ? secEps.revList : [];
+  const revUnit = pickSecMonetaryUnit(revList);
+  if (revUnit && primaryShares.length > 0) {
+    const revFx = SEC_MONETARY_FX[revUnit] || 1;
+    const revScale = revFx * adsMult * postScale;
+    const revByPeriod = new Map();
+    for (let ti = 0; ti < revList.length; ti++) {
+      const item = revList[ti];
+      const rawArr = item?.units?.[revUnit];
+      if (!Array.isArray(rawArr) || rawArr.length === 0) continue;
+      const valid = filterSecValidObs(rawArr);
+      // Within this tag, keep latest filed per (start, end)
+      const tagMap = new Map();
+      for (const x of valid) {
+        if (!Number.isFinite(x.v) || x.v <= 0) continue;
+        const key = `${x.start}|${x.end}`;
+        const prev = tagMap.get(key);
+        if (!prev || x.fMs >= prev.fMs) tagMap.set(key, x);
+      }
+      for (const [key, x] of tagMap.entries()) {
+        const existing = revByPeriod.get(key);
+        if (!existing) {
+          revByPeriod.set(key, { ...x, tag: item.tag, prio: ti });
+        } else {
+          // If a consolidated total-revenue tag (Revenues / RevenuesNetOfInterestExpense / TotalRevenuesAndOtherIncome)
+          // coexists with an ASC-606 subset tag (e.g. SOFI, CRCL where interest/reserve income is 80-90% of total revenue),
+          // prefer the consolidated total figure (within 25x to guard against 1,000x scale glitches).
+          const curIsTotal =
+            item.tag === 'Revenues' ||
+            item.tag === 'Revenue' ||
+            item.tag === 'RevenuesNetOfInterestExpense' ||
+            item.tag === 'TotalRevenuesAndOtherIncome';
+          if (curIsTotal && x.v > existing.v * 1.02 && x.v < existing.v * 25) {
+            revByPeriod.set(key, { ...x, tag: item.tag, prio: ti });
+          }
+        }
+      }
+    }
+
+    const rQuarters = new Map();
+    const rYtds = [];
+    const rAnnuals = new Map();
+    for (const rec of revByPeriod.values()) {
+      if (rec.dur >= 70 && rec.dur <= 115) {
+        rQuarters.set(rec.eMs, { sMs: rec.sMs, eMs: rec.eMs, val: rec.v, end: rec.end });
+      } else if (rec.dur >= 150 && rec.dur <= 300) {
+        rYtds.push(rec);
+      } else if (rec.dur >= 330 && rec.dur <= 400) {
+        rAnnuals.set(rec.eMs, { sMs: rec.sMs, eMs: rec.eMs, val: rec.v, end: rec.end });
+      }
+    }
+
+    // Derive standalone Q4 Revenue = Annual - 9M YTD (or Annual - sum of Q1..Q3)
+    for (const a of rAnnuals.values()) {
+      let hasQ4 = false;
+      for (const qe of rQuarters.keys()) {
+        if (Math.abs(qe - a.eMs) <= 10 * 86_400_000) {
+          hasQ4 = true;
+          break;
+        }
+      }
+      if (hasQ4) continue;
+      const m9 = rYtds
+        .filter((y) => y.dur >= 240 && y.dur <= 300 && Math.abs(y.sMs - a.sMs) <= 10 * 86_400_000 && y.eMs < a.eMs)
+        .sort((x, y) => y.eMs - x.eMs);
+      if (m9.length > 0) {
+        const q4 = a.val - m9[0].v;
+        if (q4 > 0 && q4 < a.val * 0.85) {
+          rQuarters.set(a.eMs, { sMs: m9[0].eMs, eMs: a.eMs, val: q4, end: a.end });
+        }
+      } else {
+        const inYr = Array.from(rQuarters.values()).filter(
+          (q) => q.sMs >= a.sMs - 10 * 86_400_000 && q.eMs <= a.eMs - 45 * 86_400_000
+        );
+        if (inYr.length === 3) {
+          const lastStart = Math.max(...inYr.map((q) => q.eMs));
+          const qSum = inYr.reduce((acc, q) => acc + q.val, 0);
+          const q4 = a.val - qSum;
+          if (q4 > 0 && q4 < a.val * 0.85) {
+            rQuarters.set(a.eMs, { sMs: lastStart, eMs: a.eMs, val: q4, end: a.end });
+          }
+        }
+      }
+    }
+
+    const rqSorted = Array.from(rQuarters.values()).sort((a, b) => a.eMs - b.eMs);
+    const dedupRQ = [];
+    for (const q of rqSorted) {
+      if (dedupRQ.length > 0 && Math.abs(q.eMs - dedupRQ[dedupRQ.length - 1].eMs) < 25 * 86_400_000) {
+        dedupRQ[dedupRQ.length - 1] = q;
+      } else {
+        dedupRQ.push(q);
+      }
+    }
+
+    const rawTtmRev = [];
+    if (dedupRQ.length >= 4) {
+      for (let i = 3; i < dedupRQ.length; i++) {
+        const spanDays = (dedupRQ[i].eMs - dedupRQ[i - 3].sMs) / 86_400_000;
+        if (spanDays >= 260 && spanDays <= 430) {
+          const ttm = dedupRQ[i - 3].val + dedupRQ[i - 2].val + dedupRQ[i - 1].val + dedupRQ[i].val;
+          if (ttm > 0) rawTtmRev.push({ t: dedupRQ[i].eMs, val: ttm, date: dedupRQ[i].end });
+        }
+      }
+    }
+    const firstRevQ = rawTtmRev.length > 0 ? rawTtmRev[0].t : Infinity;
+    for (const a of Array.from(rAnnuals.values()).sort((x, y) => x.eMs - y.eMs)) {
+      if (a.eMs < firstRevQ - 45 * 86_400_000 && a.val > 0) {
+        rawTtmRev.push({ t: a.eMs, val: a.val, date: a.end });
+      }
+    }
+    // Recent IPO fallback (e.g. SPCX, CBRS with < 4 quarters and no 10-K yet): annualize 9M/6M YTD (or standalone quarters)
+    if (rawTtmRev.length === 0) {
+      const ytdByEnd = new Map();
+      for (const y of rYtds) {
+        if (y.v > 0 && y.dur >= 150 && y.dur <= 300) {
+          const prev = ytdByEnd.get(y.eMs);
+          if (!prev || y.dur > prev.dur) ytdByEnd.set(y.eMs, y);
+        }
+      }
+      if (ytdByEnd.size > 0) {
+        for (const y of Array.from(ytdByEnd.values()).sort((a, b) => a.eMs - b.eMs)) {
+          rawTtmRev.push({ t: y.eMs, val: y.v * (365 / y.dur), date: y.end });
+        }
+      } else {
+        for (const q of dedupRQ) {
+          if (q.val > 0) rawTtmRev.push({ t: q.eMs, val: q.val * 4, date: q.end });
+        }
+      }
+    }
+    rawTtmRev.sort((a, b) => a.t - b.t);
+    const cleanTtmRev = removeSecScaleGlitches(rawTtmRev, 'val');
+    for (const r of cleanTtmRev) {
+      const sh = resolveSharesAt(r.t);
+      if (!sh || sh <= 0) continue;
+      const revPs = (r.val / sh) * revScale;
+      if (Number.isFinite(revPs) && revPs > 0) {
+        revPsPoints.push({ t: r.t, revPs: Math.round(revPs * 10000) / 10000, date: r.date });
+      }
+    }
+    revPsPoints = removeSecScaleGlitches(revPsPoints, 'revPs');
+  }
+
+  // Freshness anchor for annual-only 20-F ADRs (P/S)
+  const nasdaqTtmRevPs =
+    Number.isFinite(opts.ttmRev) && opts.ttmRev > 0 && impliedShares
+      ? opts.ttmRev / impliedShares
+      : null;
+  if (revPsPoints.length > 0 && nasdaqTtmRevPs !== null && Date.now() - revPsPoints[revPsPoints.length - 1].t > 135 * 86_400_000) {
+    const lastR = revPsPoints[revPsPoints.length - 1];
+    const anchorMs = Math.max(lastR.t + 60 * 86_400_000, Math.min(latestQMs, Date.now()));
+    revPsPoints.push({
+      t: anchorMs,
+      revPs: Math.round(nasdaqTtmRevPs * 10000) / 10000,
+      date: 'TTM',
+      source: 'nasdaq',
+    });
+  }
+
+  // 9. Build split-adjusted historical MRQ Book Value per Share (for P/B)
+  let bvPsPoints = [];
+  const eqList = Array.isArray(secEps.equityList) ? secEps.equityList : [];
+  const eqUnit = pickSecMonetaryUnit(eqList);
+  if (eqUnit && primaryShares.length > 0) {
+    const eqFx = SEC_MONETARY_FX[eqUnit] || 1;
+    const eqScale = eqFx * adsMult * postScale;
+    const eqByEnd = new Map();
+    for (let ti = 0; ti < eqList.length; ti++) {
+      const item = eqList[ti];
+      const rawArr = item?.units?.[eqUnit];
+      if (!Array.isArray(rawArr) || rawArr.length === 0) continue;
+      const valid = filterSecInstantObs(rawArr);
+      const tagMap = new Map();
+      for (const x of valid) {
+        const prev = tagMap.get(x.eMs);
+        if (!prev || x.fMs >= prev.fMs) tagMap.set(x.eMs, x);
+      }
+      for (const [eMs, x] of tagMap.entries()) {
+        if (!eqByEnd.has(eMs)) {
+          eqByEnd.set(eMs, x);
+        }
+      }
+    }
+    const eqSorted = Array.from(eqByEnd.values()).sort((a, b) => a.eMs - b.eMs);
+    const dedupEq = [];
+    for (const q of eqSorted) {
+      if (dedupEq.length > 0 && Math.abs(q.eMs - dedupEq[dedupEq.length - 1].eMs) < 20 * 86_400_000) {
+        dedupEq[dedupEq.length - 1] = q;
+      } else {
+        dedupEq.push(q);
+      }
+    }
+    for (const q of dedupEq) {
+      const sh = resolveSharesAt(q.eMs);
+      if (!sh || sh <= 0) continue;
+      const bvPs = (q.v / sh) * eqScale;
+      if (Number.isFinite(bvPs)) {
+        bvPsPoints.push({ t: q.eMs, bvPs: Math.round(bvPs * 10000) / 10000, date: q.end });
+      }
+    }
+    // Filter out extreme single-point positive scale typos (keeping genuine negative equity intact)
+    bvPsPoints = removeSecScaleGlitches(bvPsPoints, 'bvPs');
+  }
+
+  // Freshness anchor for annual-only 20-F ADRs (P/B) — guard against stale Nasdaq ADR quarterly balance sheets
+  const nasdaqBvPs =
+    Number.isFinite(opts.mrqEquity) && impliedShares
+      ? opts.mrqEquity / impliedShares
+      : null;
+  if (bvPsPoints.length > 0 && nasdaqBvPs !== null && Date.now() - bvPsPoints[bvPsPoints.length - 1].t > 135 * 86_400_000) {
+    const lastB = bvPsPoints[bvPsPoints.length - 1];
+    const ratioConsistent =
+      lastB.bvPs <= 0 ||
+      nasdaqBvPs <= 0 ||
+      (nasdaqBvPs / lastB.bvPs >= 0.35 && nasdaqBvPs / lastB.bvPs <= 3.0);
+    if (ratioConsistent) {
+      const anchorMs = Math.max(lastB.t + 60 * 86_400_000, Math.min(latestQMs, Date.now()));
+      bvPsPoints.push({
+        t: anchorMs,
+        bvPs: Math.round(nasdaqBvPs * 10000) / 10000,
+        date: 'MRQ',
+        source: 'nasdaq',
+      });
+    }
+  }
+
+  return {
+    points,
+    revPsPoints,
+    bvPsPoints,
+    splits: splitEvents.map((s) => s.desc),
+    unit,
+    revUnit,
+    eqUnit,
+    scale,
+  };
 }
 
 async function fetchStockInsights(coin) {
@@ -3145,8 +3565,26 @@ async function fetchStockInsights(coin) {
   const resolvedCountry = curated?.country || countryName;
   const resolvedCadence = curated?.cadence || defaultCadence;
 
-  // Build true split-adjusted historical rolling 4Q TTM EPS timeline (SEC EDGAR + Nasdaq anchor, or static snapshot on GitHub Pages Web)
+  // Compute TTM Revenue & MRQ Equity from Nasdaq quarterly statements when fresh (< 3yr), else latest annual
+  const qBal = finQ.balanceSheetTable;
+  const rawQBalPeriods = qBal?.headers
+    ? [qBal.headers.value2, qBal.headers.value3, qBal.headers.value4, qBal.headers.value5].filter((v) => v && String(v).trim())
+    : [];
+  const latestQBalMs = rawQBalPeriods.length > 0 ? parseFlexDateMs(rawQBalPeriods[0]) : null;
+  const hasRecentQBal = Boolean(latestQBalMs && Date.now() - latestQBalMs < 3 * 366 * 86_400_000);
+  const qEqArr = hasRecentQBal
+    ? findFinRow(qBal, ['total equity', 'total stockholders equity', 'stockholders equity', "total shareholders' equity"])
+    : null;
+  const mrqEquity = qEqArr?.[0] ?? latestEquity;
+  let ttmRev = latestRev;
+  if (qRev && qRev.length >= 4 && qRev.slice(0, 4).every((v) => Number.isFinite(v) && v > 0)) {
+    ttmRev = qRev[0] + qRev[1] + qRev[2] + qRev[3];
+  }
+
+  // Build true split-adjusted historical rolling 4Q TTM EPS, TTM Revenue/Share (P/S), and MRQ Book Value/Share (P/B)
   let epsHistory = [];
+  let revPsHistory = [];
+  let bvPsHistory = [];
   if (!isIndexProxy && !isEtf && !isValPerp && assetKind === 'stock') {
     const latestQEndMs = quarterlyReports.length > 0 && Number.isFinite(quarterlyReports[0].periodMs)
       ? quarterlyReports[0].periodMs
@@ -3154,27 +3592,56 @@ async function fetchStockInsights(coin) {
     if (raw?.secEps) {
       const secBuilt = computeSecHistoricalTtmEps(raw.secEps, {
         ttmEps,
+        ttmRev,
+        mrqEquity,
         impliedShares,
         latestQEndMs,
       });
       epsHistory = secBuilt.points;
+      revPsHistory = secBuilt.revPsPoints || [];
+      bvPsHistory = secBuilt.bvPsPoints || [];
     } else if (window.HS_STATIC_WEB && !hasNativeBridge() && !isLocalServerHost() && !getWebApiBase()) {
       const staticMap = await fetchStaticEpsHistoryMap();
       const symKey = (querySymbol || ticker || '').toUpperCase();
       const entry = staticMap && staticMap.tickers ? staticMap.tickers[symKey] : null;
       if (Array.isArray(entry) && entry.length > 0) {
         epsHistory = entry.map(([t, eps, date]) => ({ t, eps, date: date || '' }));
-        if (ttmEps === null && epsHistory.length > 0) {
-          ttmEps = epsHistory[epsHistory.length - 1].eps;
+      } else if (entry && typeof entry === 'object') {
+        if (Array.isArray(entry.eps)) {
+          epsHistory = entry.eps.map(([t, eps, date]) => ({ t, eps, date: date || '' }));
+        }
+        if (Array.isArray(entry.revPs)) {
+          revPsHistory = entry.revPs.map(([t, revPs, date]) => ({ t, revPs, date: date || '' }));
+        }
+        if (Array.isArray(entry.bvPs)) {
+          bvPsHistory = entry.bvPs.map(([t, bvPs, date]) => ({ t, bvPs, date: date || '' }));
         }
       }
+      if (ttmEps === null && epsHistory.length > 0) {
+        ttmEps = epsHistory[epsHistory.length - 1].eps;
+      }
     }
-    // Recent IPO or non-SEC equity with only live Nasdaq TTM EPS: anchor ONLY from the latest quarter onward (never extrapolate backward!)
+    // Recent IPO or non-SEC equity with only live Nasdaq metrics: anchor ONLY from latest quarter onward (never extrapolate backward!)
+    const anchorMs = Math.min(latestQEndMs, Date.now());
     if (epsHistory.length === 0 && Number.isFinite(ttmEps)) {
-      const anchorMs = Math.min(latestQEndMs, Date.now());
       epsHistory = [{ t: anchorMs - 90 * 86_400_000, eps: Math.round(ttmEps * 10000) / 10000, date: 'TTM', source: 'nasdaq' }];
     }
+    if (revPsHistory.length === 0 && Number.isFinite(ttmRev) && ttmRev > 0 && impliedShares > 0) {
+      revPsHistory = [{ t: anchorMs - 90 * 86_400_000, revPs: Math.round((ttmRev / impliedShares) * 10000) / 10000, date: 'TTM', source: 'nasdaq' }];
+    }
+    if (bvPsHistory.length === 0 && Number.isFinite(mrqEquity) && impliedShares > 0) {
+      bvPsHistory = [{ t: anchorMs - 90 * 86_400_000, bvPs: Math.round((mrqEquity / impliedShares) * 10000) / 10000, date: 'MRQ', source: 'nasdaq' }];
+    }
   }
+
+  const ttmRevPerShare =
+    revPsHistory.length > 0
+      ? revPsHistory[revPsHistory.length - 1].revPs
+      : (Number.isFinite(ttmRev) && ttmRev > 0 && impliedShares > 0 ? ttmRev / impliedShares : null);
+  const bookPerShare =
+    bvPsHistory.length > 0
+      ? bvPsHistory[bvPsHistory.length - 1].bvPs
+      : (Number.isFinite(mrqEquity) && impliedShares > 0 ? mrqEquity / impliedShares : null);
 
   const parsed = {
     ticker,
@@ -3186,7 +3653,7 @@ async function fetchStockInsights(coin) {
     curated,
     hlStats,
     rangeSource,
-    hasFundamentals: Boolean(refMarketCap || latestRev || ttmEps || epsHistory.length > 0 || prof?.CompanyDescription?.value || target?.priceTarget || curated || hlStats),
+    hasFundamentals: Boolean(refMarketCap || latestRev || ttmEps || epsHistory.length > 0 || revPsHistory.length > 0 || bvPsHistory.length > 0 || prof?.CompanyDescription?.value || target?.priceTarget || curated || hlStats),
     companyName: curated?.companyName || (!isIndexProxy && prof?.CompanyName?.value) || (!isIndexProxy && infoData?.companyName) || COMPANY_NAMES[ticker] || ticker,
     exchange: curated?.exchange || sumData.Exchange?.value || infoData?.exchange || (isEtf ? 'US ETF' : 'Hyperliquid HIP-3'),
     sector: curated?.sector || sumData.Sector?.value || prof?.Sector?.value || (isEtf ? 'Exchange Traded Fund' : null),
@@ -3200,7 +3667,11 @@ async function fetchStockInsights(coin) {
     impliedShares,
     ttmEps,
     forwardEps,
+    ttmRevPerShare,
+    bookPerShare,
     epsHistory,
+    revPsHistory,
+    bvPsHistory,
     epsQuarters: epsList,
     pegValue: Number.isFinite(Number(peg?.pegValue)) ? Number(peg.pegValue) : null,
     annualDividend,
@@ -3331,8 +3802,18 @@ function computeLiveValuation(ins, livePrice) {
     ? ins.pegValue * ((livePrice * sf) / ins.refPrice)
     : ins.pegValue;
 
-  const livePS = !ins.isIndexProxy && liveMarketCap && ins.financials?.latestRev > 0 ? liveMarketCap / ins.financials.latestRev : null;
-  const livePB = !ins.isIndexProxy && liveMarketCap && ins.financials?.totalEquity > 0 ? liveMarketCap / ins.financials.totalEquity : null;
+  const adjTtmRevPs = Number.isFinite(ins.ttmRevPerShare) ? ins.ttmRevPerShare / sf : null;
+  const adjBookPs = Number.isFinite(ins.bookPerShare) ? ins.bookPerShare / sf : null;
+  const livePS = !ins.isIndexProxy
+    ? (adjTtmRevPs && adjTtmRevPs > 0
+        ? livePrice / adjTtmRevPs
+        : (liveMarketCap && ins.financials?.latestRev > 0 ? liveMarketCap / ins.financials.latestRev : null))
+    : null;
+  const livePB = !ins.isIndexProxy
+    ? (adjBookPs && adjBookPs > 0
+        ? livePrice / adjBookPs
+        : (liveMarketCap && ins.financials?.totalEquity > 0 ? liveMarketCap / ins.financials.totalEquity : null))
+    : null;
   const liveEV = !ins.isIndexProxy && liveMarketCap
     ? liveMarketCap + (ins.financials?.totalDebt || 0) - (ins.financials?.totalCash || 0)
     : null;

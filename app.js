@@ -141,6 +141,8 @@
           volume: true,
           vpvr: false,
           pe: false,
+          ps: false,
+          pb: false,
           rsi: false,
           macd: false,
           stoch: false,
@@ -1279,7 +1281,7 @@
         this._syncControlUI();
         this.mainChart?.setIndicators(this.prefs.indicators);
         for (const pane of this.gridControllers) pane.chart?.setIndicators(this.prefs.indicators);
-        if (key === 'pe' && cb.checked) {
+        if ((key === 'pe' || key === 'ps' || key === 'pb') && cb.checked) {
           this._syncFundamentalContextForChart(this.prefs.activeSymbol);
         }
       });
@@ -1293,7 +1295,7 @@
         this._syncControlUI();
         this.mainChart?.setIndicators(this.prefs.indicators);
         for (const pane of this.gridControllers) pane.chart?.setIndicators(this.prefs.indicators);
-        if (key === 'pe' && this.prefs.indicators.pe) {
+        if ((key === 'pe' || key === 'ps' || key === 'pb') && this.prefs.indicators[key]) {
           this._syncFundamentalContextForChart(this.prefs.activeSymbol);
         }
       });
@@ -2484,26 +2486,51 @@
 
     // MARK: Live Stock Insights & Real-Time Fundamental Valuation
 
+    _buildFundamentalContextPayload(symbol, ins) {
+      const hasEpsHist = Array.isArray(ins?.epsHistory) && ins.epsHistory.length > 0;
+      const hasRevHist = Array.isArray(ins?.revPsHistory) && ins.revPsHistory.length > 0;
+      const hasBvHist = Array.isArray(ins?.bvPsHistory) && ins.bvPsHistory.length > 0;
+      if (
+        !ins ||
+        (ins.ttmEps == null &&
+          ins.forwardEps == null &&
+          ins.ttmRevPerShare == null &&
+          ins.bookPerShare == null &&
+          !hasEpsHist &&
+          !hasRevHist &&
+          !hasBvHist)
+      ) {
+        return null;
+      }
+      const m = this.markets.get(symbol);
+      const sf = m && ins.refPrice ? detectSplitFactor(ins.refPrice, m.price).factor : 1;
+      return {
+        ticker: ins.ticker,
+        ttmEps: Number.isFinite(ins.ttmEps) ? ins.ttmEps / sf : null,
+        forwardEps: Number.isFinite(ins.forwardEps) ? ins.forwardEps / sf : null,
+        ttmRevPerShare: Number.isFinite(ins.ttmRevPerShare) ? ins.ttmRevPerShare / sf : null,
+        bookPerShare: Number.isFinite(ins.bookPerShare) ? ins.bookPerShare / sf : null,
+        epsHistory: hasEpsHist
+          ? ins.epsHistory.map((pt) => ({ t: pt.t, eps: pt.eps / sf, date: pt.date || '' }))
+          : [],
+        revPsHistory: hasRevHist
+          ? ins.revPsHistory.map((pt) => ({ t: pt.t, revPs: pt.revPs / sf, date: pt.date || '' }))
+          : [],
+        bvPsHistory: hasBvHist
+          ? ins.bvPsHistory.map((pt) => ({ t: pt.t, bvPs: pt.bvPs / sf, date: pt.date || '' }))
+          : [],
+      };
+    }
+
     async _syncFundamentalContextForChart(symbol) {
       try {
+        this.mainChart?.setFundamentalLoading(true);
         const ins = await fetchStockInsights(symbol);
         if (this.prefs.activeSymbol !== symbol) return;
-        const hasHistory = Array.isArray(ins?.epsHistory) && ins.epsHistory.length > 0;
-        if (ins && (ins.ttmEps != null || ins.forwardEps != null || hasHistory)) {
-          const m = this.markets.get(symbol);
-          const sf = m && ins.refPrice ? detectSplitFactor(ins.refPrice, m.price).factor : 1;
-          this.mainChart?.setFundamentalContext({
-            ticker: ins.ticker,
-            ttmEps: Number.isFinite(ins.ttmEps) ? ins.ttmEps / sf : null,
-            forwardEps: Number.isFinite(ins.forwardEps) ? ins.forwardEps / sf : null,
-            epsHistory: hasHistory
-              ? ins.epsHistory.map((pt) => ({ t: pt.t, eps: pt.eps / sf, date: pt.date || '' }))
-              : [],
-          });
-        } else {
-          this.mainChart?.setFundamentalContext(null);
-        }
-      } catch (_) {}
+        this.mainChart?.setFundamentalContext(this._buildFundamentalContextPayload(symbol, ins));
+      } catch (_) {
+        if (this.prefs.activeSymbol === symbol) this.mainChart?.setFundamentalLoading(false);
+      }
     }
 
     async loadInsights(symbol) {
@@ -2532,21 +2559,7 @@
         if (seq !== this._insightsLoadSeq) return;
         this.activeInsights = ins;
         this.activeInsightsSymbol = symbol;
-        const hasHistory = Array.isArray(ins?.epsHistory) && ins.epsHistory.length > 0;
-        if (ins && (ins.ttmEps != null || ins.forwardEps != null || hasHistory)) {
-          const m = this.markets.get(symbol);
-          const sf = m && ins.refPrice ? detectSplitFactor(ins.refPrice, m.price).factor : 1;
-          this.mainChart?.setFundamentalContext({
-            ticker: ins.ticker,
-            ttmEps: Number.isFinite(ins.ttmEps) ? ins.ttmEps / sf : null,
-            forwardEps: Number.isFinite(ins.forwardEps) ? ins.forwardEps / sf : null,
-            epsHistory: hasHistory
-              ? ins.epsHistory.map((pt) => ({ t: pt.t, eps: pt.eps / sf, date: pt.date || '' }))
-              : [],
-          });
-        } else {
-          this.mainChart?.setFundamentalContext(null);
-        }
+        this.mainChart?.setFundamentalContext(this._buildFundamentalContextPayload(symbol, ins));
         this.renderInsights(null);
       } catch (err) {
         if (seq !== this._insightsLoadSeq) return;
@@ -4951,6 +4964,12 @@
       let extra = '';
       if (this.prefs.indicators.pe && info.pe != null) {
         extra += `<span class="hud-item" style="color:var(--accent)">P/E<b>${info.pe.toFixed(1)}x</b></span>`;
+      }
+      if (this.prefs.indicators.ps && info.ps != null) {
+        extra += `<span class="hud-item" style="color:#38bdf8">P/S<b>${info.ps.toFixed(2)}x</b></span>`;
+      }
+      if (this.prefs.indicators.pb && info.pb != null) {
+        extra += `<span class="hud-item" style="color:#a78bfa">P/B<b>${info.pb.toFixed(2)}x</b></span>`;
       }
       if (this.prefs.indicators.ema20 && info.ema20 != null) {
         extra += `<span class="hud-item" style="color:var(--cyan)">EMA20<b>${formatPrice(info.ema20)}</b></span>`;
