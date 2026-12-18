@@ -279,6 +279,7 @@ body.platform-web .ios-device-btn {
   border-radius: 7px;
   padding: 2px;
   gap: 2px;
+  flex-shrink: 0;
 }
 
 .seg-btn {
@@ -289,6 +290,8 @@ body.platform-web .ios-device-btn {
   font-weight: 600;
   padding: 4px 10px;
   border-radius: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: all 0.14s ease;
 }
@@ -1629,7 +1632,7 @@ body.platform-web .ios-device-btn {
 }
 
 .pf-side-card .pnl-bar-row {
-  grid-template-columns: 44px 1fr 74px;
+  grid-template-columns: 46px 1fr 82px;
   gap: 6px;
   font-size: 10.5px;
 }
@@ -1788,14 +1791,50 @@ body.platform-web .ios-device-btn {
   }
 }
 
-@media (max-width: 1000px) {
-  .pf-main-grid {
-    grid-template-columns: 1fr;
-    min-height: 420px;
+@container (max-width: 675px) {
+  .pf-holdings-card .holdings-table th:nth-child(7),
+  .pf-holdings-card .holdings-table td:nth-child(7) {
+    display: none;
   }
-  .pf-side-stack {
-    flex-direction: row;
-    min-height: 165px;
+  .pf-holdings-card .holdings-table thead th,
+  .pf-holdings-card .holdings-table td {
+    padding: 4px 3.5px;
+  }
+  .pf-holdings-card .holding-asset-cell {
+    min-width: 74px;
+    max-width: 98px;
+  }
+  .pf-holdings-card .holding-note {
+    max-width: 92px;
+  }
+}
+
+@container (max-width: 600px) {
+  .pf-holdings-card .holdings-table th:nth-child(4),
+  .pf-holdings-card .holdings-table td:nth-child(4) {
+    display: none;
+  }
+  .pf-holdings-card .holding-note {
+    display: none;
+  }
+  .pf-holdings-card .holding-asset-cell {
+    min-width: 64px;
+    max-width: 86px;
+  }
+  .pf-holdings-card .holdings-table {
+    font-size: 10.5px;
+  }
+  .pf-holdings-card .tbl-action-btn {
+    padding: 2px 4px;
+    font-size: 9px;
+    margin-left: 1.5px;
+  }
+}
+
+@container (max-width: 490px) {
+  .pf-holdings-card .holdings-table th:nth-child(3),
+  .pf-holdings-card .holdings-table td:nth-child(3) {
+    display: none;
   }
 }
 
@@ -3292,15 +3331,30 @@ body.platform-web .ios-device-btn {
 .pf-perf-controls {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 4px;
+  flex-wrap: wrap;
+  gap: 5px 6px;
   max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.pf-perf-controls::-webkit-scrollbar {
-  display: none;
+.pf-ranges-bar {
+  flex-wrap: wrap;
+  flex-shrink: 1;
+  max-width: 100%;
+}
+
+.pf-ranges-bar .seg-btn {
+  padding: 3px 5.5px;
+  font-size: 10.5px;
+}
+
+#pfPerfMode {
+  flex-shrink: 0;
+}
+
+#pfPerfMode .seg-btn {
+  padding: 3.5px 8px;
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .pf-bench-row {
@@ -4532,12 +4586,41 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
     font-size: 10.5px;
   }
   .pf-main-grid {
-    grid-template-columns: 1fr;
-    min-height: 410px;
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 auto;
+    height: auto;
+    min-height: 0;
+  }
+  .pf-perf-card {
+    flex: 0 0 auto;
+    height: auto;
+    overflow: hidden;
+  }
+  .pf-perf-canvas-wrap {
+    flex: 0 0 210px;
+    height: 210px;
+    min-height: 210px;
   }
   .pf-side-stack {
+    flex: 0 0 auto;
     flex-direction: row;
-    min-height: 160px;
+    height: auto;
+    min-height: 0;
+  }
+  .pf-side-card {
+    flex: 1 1 0;
+    min-height: 155px;
+    height: auto;
+    overflow: visible;
+  }
+  .pf-side-card .pnl-bars {
+    flex: 0 0 auto;
+    max-height: none;
+    overflow-y: visible;
+  }
+  .pf-holdings-scroll {
+    max-height: none;
   }
   .insights-scroll,
   .tools-scroll {
@@ -4548,6 +4631,18 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
 @media (max-width: 960px) {
   .brand-name {
     display: none;
+  }
+  .tab-bar {
+    grid-template-columns: 20px minmax(0, 1.25fr) minmax(0, 1.2fr) minmax(0, 1.15fr) 24px;
+    gap: 1px;
+    padding: 0 5px 7px;
+  }
+  .tab-btn {
+    font-size: 9.8px;
+    padding: 4px 1px;
+  }
+  .toolbar-group {
+    flex-wrap: wrap;
   }
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4579,12 +4674,47 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
     padding: 0;
     justify-content: center;
   }
+  .titlebar {
+    padding: 0 8px 0 72px;
+    gap: 5px;
+  }
+  body.platform-win .titlebar {
+    padding-left: 8px;
+  }
+  .titlebar-left, .titlebar-center, .titlebar-right {
+    gap: 4px;
+  }
+  .titlebar .seg-btn {
+    padding: 3.5px 6px;
+    font-size: 10.5px;
+  }
   .portfolio-banner .pb-label {
     display: none;
   }
   .portfolio-banner {
-    gap: 6px;
+    gap: 5px;
     padding: 3px 7px;
+  }
+  .sidebar {
+    width: 184px;
+    min-width: 182px;
+  }
+  .tab-bar {
+    grid-template-columns: 20px minmax(0, 1.25fr) minmax(0, 1.2fr) minmax(0, 1.15fr) 24px;
+    gap: 1px;
+    padding: 0 5px 7px;
+  }
+  .tab-btn {
+    font-size: 9.8px;
+    padding: 4px 1px;
+  }
+  .filter-row {
+    gap: 4px;
+    padding: 0 6px 7px;
+  }
+  .mini-select {
+    font-size: 10px;
+    padding: 3.5px 4px;
   }
   .asset-title-row h1 {
     font-size: 16px;
@@ -4598,8 +4728,8 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
     gap: 6px 12px;
   }
   .book-panel {
-    width: 164px;
-    min-width: 158px;
+    width: 150px;
+    min-width: 146px;
   }
   .pf-bench-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4623,12 +4753,51 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
 }
 
 @media (max-width: 760px) {
+  .titlebar {
+    padding: 0 6px 0 70px;
+    gap: 4px;
+  }
+  body.platform-win .titlebar {
+    padding-left: 6px;
+  }
+  .titlebar .seg-btn {
+    padding: 3px 5px;
+    font-size: 10px;
+  }
+  .titlebar .portfolio-banner {
+    display: none;
+  }
+  #btnChangeBasis,
+  #btnColorScheme,
+  #btnLegal {
+    padding: 3px 6px;
+    font-size: 10px;
+  }
+  .book-panel {
+    display: none;
+  }
   .pf-side-stack {
     flex-direction: column;
+    height: auto;
     min-height: 0;
   }
   .pf-side-card {
-    min-height: 155px;
+    flex: 0 0 auto;
+    min-height: 0;
+    height: auto;
+    overflow: visible;
+  }
+  .pf-side-card .donut-layout {
+    flex: 0 0 auto;
+    min-height: 118px;
+  }
+  .pf-side-card .pnl-bars {
+    flex: 0 0 auto;
+    max-height: none;
+    overflow: visible;
+  }
+  .pf-side-card .pnl-bar-row {
+    grid-template-columns: 48px 1fr 88px;
   }
   .ins-hero-price {
     align-items: flex-start;
