@@ -143,17 +143,20 @@
     return out;
   }
 
-  function computeVWAP(candles) {
+  function computeVWAP(candles, interval = null) {
     const out = new Array(candles.length).fill(null);
     let cumPV = 0;
     let cumV = 0;
     let prevDay = null;
+    const isIntraday = interval
+      ? intervalToMs(interval) < 43_200_000
+      : (candles.length > 1 && candles[1].t - candles[0].t < 43_200_000);
     for (let i = 0; i < candles.length; i++) {
       const c = candles[i];
       const d = new Date(c.t);
       const dayKey = `${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}`;
       // Reset session VWAP on intraday intervals; keep rolling cumulative on >=1d
-      if (candles.length > 1 && candles[1].t - candles[0].t < 43_200_000 && dayKey !== prevDay) {
+      if (isIntraday && dayKey !== prevDay) {
         cumPV = 0;
         cumV = 0;
         prevDay = dayKey;
@@ -580,9 +583,13 @@
       this._lastYMax = 100;
 
       this._raf = null;
-      this._countdownTimer = setInterval(() => {
-        if (this.rawCandles.length > 0) this.requestDraw();
-      }, 1000);
+      this._countdownTimer = this.compact
+        ? null
+        : setInterval(() => {
+            if (this.rawCandles.length > 0 && !document.hidden && this.container.offsetParent !== null) {
+              this.requestDraw();
+            }
+          }, 1000);
 
       this._bindEvents();
       this._resizeObserver = new ResizeObserver(() => this.resize());
@@ -652,6 +659,7 @@
 
     setIndicators(ind) {
       this.indicators = { ...this.indicators, ...ind };
+      if (this.rawCandles.length > 0) this._recomputeDerived();
       this.requestDraw();
     }
 
@@ -1032,19 +1040,20 @@
       this.displayCandles =
         this.chartType === 'heikin' ? computeHeikinAshi(this.rawCandles) : this.rawCandles;
       const closes = this.rawCandles.map((c) => c.c);
-      this.ema20 = computeEMA(closes, 20);
-      this.ema50 = computeEMA(closes, 50);
-      this.sma100 = computeSMA(closes, 100);
-      this.sma200 = computeSMA(closes, 200);
-      this.vwap = computeVWAP(this.rawCandles);
-      this.bb = computeBB(closes, 20, 2);
-      this.ichimoku = computeIchimoku(this.rawCandles);
-      this.psar = computePSAR(this.rawCandles);
-      this.rsi = computeRSI(closes, 14);
-      this.macd = computeMACD(closes, 12, 26, 9);
-      this.stoch = computeStoch(this.rawCandles, 14, 3);
-      this.atr = computeATR(this.rawCandles, 14);
-      this.obv = computeOBV(this.rawCandles);
+      const ind = this.indicators || {};
+      this.ema20 = ind.ema20 ? computeEMA(closes, 20) : [];
+      this.ema50 = ind.ema50 ? computeEMA(closes, 50) : [];
+      this.sma100 = ind.sma100 ? computeSMA(closes, 100) : [];
+      this.sma200 = ind.sma200 ? computeSMA(closes, 200) : [];
+      this.vwap = ind.vwap ? computeVWAP(this.rawCandles, this.interval) : [];
+      this.bb = ind.bb ? computeBB(closes, 20, 2) : { mid: [], upper: [], lower: [] };
+      this.ichimoku = ind.ichimoku ? computeIchimoku(this.rawCandles) : { tenkan: [], kijun: [], spanA: [], spanB: [] };
+      this.psar = ind.psar ? computePSAR(this.rawCandles) : [];
+      this.rsi = ind.rsi ? computeRSI(closes, 14) : [];
+      this.macd = ind.macd ? computeMACD(closes, 12, 26, 9) : { macd: [], signal: [], hist: [] };
+      this.stoch = ind.stoch ? computeStoch(this.rawCandles, 14, 3) : { k: [], d: [] };
+      this.atr = ind.atr ? computeATR(this.rawCandles, 14) : [];
+      this.obv = ind.obv ? computeOBV(this.rawCandles) : [];
       const buildRatioSeries = (history, valKey, fallbackVal, minPositive) => {
         const ratioSeries = new Array(closes.length).fill(null);
         const denomSeries = new Array(closes.length).fill(null);
@@ -1242,17 +1251,35 @@
           if (this.ema20[i] < lo) lo = this.ema20[i];
           if (this.ema20[i] > hi) hi = this.ema20[i];
         }
-        if (this.indicators.ema50 && this.ema50[i] !== null) {
+        if (this.indicators.ema50 && this.ema50[i] != null) {
           if (this.ema50[i] < lo) lo = this.ema50[i];
           if (this.ema50[i] > hi) hi = this.ema50[i];
         }
-        if (this.indicators.sma200 && this.sma200[i] !== null) {
+        if (this.indicators.sma100 && this.sma100[i] != null) {
+          if (this.sma100[i] < lo) lo = this.sma100[i];
+          if (this.sma100[i] > hi) hi = this.sma100[i];
+        }
+        if (this.indicators.sma200 && this.sma200[i] != null) {
           if (this.sma200[i] < lo) lo = this.sma200[i];
           if (this.sma200[i] > hi) hi = this.sma200[i];
         }
-        if (this.indicators.vwap && this.vwap[i] !== null) {
+        if (this.indicators.vwap && this.vwap[i] != null) {
           if (this.vwap[i] < lo) lo = this.vwap[i];
           if (this.vwap[i] > hi) hi = this.vwap[i];
+        }
+        if (this.indicators.ichimoku && this.ichimoku) {
+          const ivs = [this.ichimoku.tenkan[i], this.ichimoku.kijun[i], this.ichimoku.spanA[i], this.ichimoku.spanB[i]];
+          for (const iv of ivs) {
+            if (iv != null) {
+              if (iv < lo) lo = iv;
+              if (iv > hi) hi = iv;
+            }
+          }
+        }
+        if (this.indicators.psar && this.psar[i] != null) {
+          const pv = this.psar[i].val;
+          if (pv < lo) lo = pv;
+          if (pv > hi) hi = pv;
         }
       }
       if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
@@ -1450,10 +1477,14 @@
         } else if (d.type === 'vline') {
           const lx = this._timeToX(d.p1.t);
           if (Math.abs(x - lx) <= threshold) return d.id;
-        } else if (d.type === 'note' || d.type === 'pricelabel') {
+        } else if (d.type === 'note') {
           const nx = this._timeToX(d.p1.t);
           const ny = this._priceToY(d.p1.price, yMin, yMax, panes.mainTop, panes.mainHeight);
           if (Math.abs(x - nx) <= 72 && Math.abs(y - (ny - 14)) <= 22) return d.id;
+        } else if (d.type === 'pricelabel') {
+          const nx = this._timeToX(d.p1.t);
+          const ny = this._priceToY(d.p1.price, yMin, yMax, panes.mainTop, panes.mainHeight);
+          if (x >= nx - 6 && x <= nx + 104 && Math.abs(y - ny) <= 16) return d.id;
         } else if (d.type === 'brush' && Array.isArray(d.points) && d.points.length >= 2) {
           for (let j = 1; j < d.points.length; j++) {
             const x1 = this._timeToX(d.points[j - 1].t);
@@ -1579,8 +1610,8 @@
         const panes = this._layoutPanes();
         const plotW = this._plotWidth();
 
-        // Drawing mode handling inside main price plot
-        if (!this.compact && this.activeTool !== 'cursor' && x < plotW && y >= panes.mainTop && y <= panes.mainBottom && this.displayCandles.length > 0) {
+        // Drawing mode handling inside main price plot (disabled in normalized % compare mode)
+        if (!this.compact && this.compareSeries.length === 0 && this.activeTool !== 'cursor' && x < plotW && y >= panes.mainTop && y <= panes.mainBottom && this.displayCandles.length > 0) {
           const pt = this._snapPoint(x, y, panes);
           const baseStyle = {
             color: this.defaultDrawingStyle.color,
@@ -1682,7 +1713,7 @@
         }
 
         // Cursor mode: check selected drawing anchor handles first, then body drag!
-        if (!this.compact && this.activeTool === 'cursor' && this.drawingsVisible && x < plotW && y >= panes.mainTop && y <= panes.mainBottom) {
+        if (!this.compact && this.compareSeries.length === 0 && this.activeTool === 'cursor' && this.drawingsVisible && x < plotW && y >= panes.mainTop && y <= panes.mainBottom) {
           const curSel = this.getSelectedDrawing();
           if (curSel && !this.drawingsLocked && !curSel.locked) {
             const handleKey = this._hitTestAnchor(curSel, x, y, panes);
@@ -1730,7 +1761,7 @@
         this.dragStartYMin = this.manualYMin;
         this.dragStartYMax = this.manualYMax;
 
-        if (x >= plotW && y <= panes.mainBottom) {
+        if (x >= plotW && y <= panes.mainBottom && this.compareSeries.length === 0) {
           this.dragging = 'yscale';
           this.canvas.style.cursor = 'ns-resize';
         } else {
@@ -1746,7 +1777,7 @@
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
         const panes = this._layoutPanes();
-        if (!this.compact && this.drawingsVisible && x < this._plotWidth()) {
+        if (!this.compact && this.compareSeries.length === 0 && this.drawingsVisible && x < this._plotWidth()) {
           const hitId = this._hitTestDrawing(x, y, panes);
           if (hitId) {
             const hitObj = this.drawings.find((d) => d.id === hitId);
@@ -1787,9 +1818,9 @@
         }
 
         if (!this.dragging) {
-          if (x >= plotW && y <= panes.mainBottom) {
+          if (x >= plotW && y <= panes.mainBottom && this.compareSeries.length === 0) {
             this.canvas.style.cursor = 'ns-resize';
-          } else if (!this.compact && this.activeTool === 'cursor' && this.drawingsVisible && x < plotW && y >= panes.mainTop && y <= panes.mainBottom) {
+          } else if (!this.compact && this.compareSeries.length === 0 && this.activeTool === 'cursor' && this.drawingsVisible && x < plotW && y >= panes.mainTop && y <= panes.mainBottom) {
             const curSel = this.getSelectedDrawing();
             if (curSel && !this.drawingsLocked && !curSel.locked && this._hitTestAnchor(curSel, x, y, panes)) {
               this.canvas.style.cursor = 'move';
@@ -1914,12 +1945,20 @@
           const dx = e.clientX - this.dragStartX;
           const deltaBars = dx / this.barSpacing;
           this.scrollOffset = this._clampScroll(this.dragStartScroll + deltaBars);
-          if (!this.autoScale) {
+          if (!this.autoScale && this.compareSeries.length === 0) {
             const dy = e.clientY - this.dragStartY;
-            const span = this.dragStartYMax - this.dragStartYMin;
-            const pricePerPx = span / panes.mainHeight;
-            this.manualYMin = this.dragStartYMin + dy * pricePerPx;
-            this.manualYMax = this.dragStartYMax + dy * pricePerPx;
+            if (this.logScale && this.dragStartYMin > 0 && this.dragStartYMax > 0) {
+              const lMin = Math.log(this.dragStartYMin);
+              const lMax = Math.log(this.dragStartYMax);
+              const logPerPx = (lMax - lMin) / Math.max(1, panes.mainHeight);
+              this.manualYMin = Math.exp(lMin + dy * logPerPx);
+              this.manualYMax = Math.exp(lMax + dy * logPerPx);
+            } else {
+              const span = this.dragStartYMax - this.dragStartYMin;
+              const pricePerPx = span / Math.max(1, panes.mainHeight);
+              this.manualYMin = this.dragStartYMin + dy * pricePerPx;
+              this.manualYMax = this.dragStartYMax + dy * pricePerPx;
+            }
           }
           this._maybeLoadMoreHistory();
           if (this.compareSeries.length > 0) this._emitHover(this.hoveredIndex);
@@ -1927,14 +1966,28 @@
         } else if (this.dragging === 'yscale') {
           const dy = e.clientY - this.dragStartY;
           const scale = Math.exp(dy * 0.006);
-          const mid = (this.dragStartYMin + this.dragStartYMax) / 2;
-          const half = ((this.dragStartYMax - this.dragStartYMin) / 2) * scale;
-          if (half > 1e-8) {
-            this.autoScale = false;
-            this.manualYMin = mid - half;
-            this.manualYMax = mid + half;
-            this.onAutoScaleChange?.(false);
-            this.requestDraw();
+          if (this.logScale && this.dragStartYMin > 0 && this.dragStartYMax > 0) {
+            const lMin = Math.log(this.dragStartYMin);
+            const lMax = Math.log(this.dragStartYMax);
+            const lMid = (lMin + lMax) / 2;
+            const lHalf = ((lMax - lMin) / 2) * scale;
+            if (lHalf > 1e-5 && lHalf < 12) {
+              this.autoScale = false;
+              this.manualYMin = Math.exp(lMid - lHalf);
+              this.manualYMax = Math.exp(lMid + lHalf);
+              this.onAutoScaleChange?.(false);
+              this.requestDraw();
+            }
+          } else {
+            const mid = (this.dragStartYMin + this.dragStartYMax) / 2;
+            const half = ((this.dragStartYMax - this.dragStartYMin) / 2) * scale;
+            if (half > 1e-8) {
+              this.autoScale = false;
+              this.manualYMin = mid - half;
+              this.manualYMax = mid + half;
+              this.onAutoScaleChange?.(false);
+              this.requestDraw();
+            }
           }
         }
       };
@@ -2024,7 +2077,7 @@
           lastTapTs = now;
 
           // If a drawing tool is active, forward touch directly to mouse drawing handlers
-          if (!this.compact && this.activeTool !== 'cursor') {
+          if (!this.compact && this.compareSeries.length === 0 && this.activeTool !== 'cursor') {
             e.preventDefault();
             this.canvas.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: t.clientX, clientY: t.clientY, bubbles: true }));
             return;
@@ -2034,15 +2087,21 @@
           const rect = this.canvas.getBoundingClientRect();
           const x = t.clientX - rect.left;
           const y = t.clientY - rect.top;
-          this.hoverX = x;
-          this.hoverY = y;
+          this.mouseX = x;
+          this.mouseY = y;
           touchPan = {
             startX: t.clientX,
             startY: t.clientY,
             startScroll: this.scrollOffset,
           };
           const idx = Math.round(this._xToIndexFloat(x));
-          if (idx >= 0 && idx < this.rawCandles.length) this._emitHover(idx);
+          if (idx >= 0 && idx < this.displayCandles.length) {
+            this.hoveredIndex = idx;
+            this._emitHover(idx);
+          } else {
+            this.hoveredIndex = null;
+            this._emitHover(null);
+          }
           this.requestDraw();
         }
       }, { passive: false });
@@ -2052,7 +2111,7 @@
           e.preventDefault();
           const curDist = Math.max(10, touchDist(e.touches[0], e.touches[1]));
           const factor = curDist / pinchState.dist;
-          const nextSpacing = Math.max(2.2, Math.min(44, pinchState.spacing * factor));
+          const nextSpacing = Math.max(0.35, Math.min(64, pinchState.spacing * factor));
           const n = this.displayCandles.length;
           const plotW = this._plotWidth();
           this.barSpacing = nextSpacing;
@@ -2067,9 +2126,9 @@
         }
         if (e.touches.length === 1) {
           const t = e.touches[0];
-          if (!this.compact && this.activeTool !== 'cursor') {
+          if (!this.compact && this.compareSeries.length === 0 && this.activeTool !== 'cursor') {
             e.preventDefault();
-            window.dispatchEvent(new MouseEvent('mousemove', { clientX: t.clientX, clientY: t.clientY, bubbles: true }));
+            this.canvas.dispatchEvent(new MouseEvent('mousemove', { clientX: t.clientX, clientY: t.clientY, bubbles: true }));
             return;
           }
           if (touchPan) {
@@ -2077,26 +2136,39 @@
             const dx = t.clientX - touchPan.startX;
             this.scrollOffset = this._clampScroll(touchPan.startScroll + dx / this.barSpacing);
             const rect = this.canvas.getBoundingClientRect();
-            this.hoverX = t.clientX - rect.left;
-            this.hoverY = t.clientY - rect.top;
-            const idx = Math.round(this._xToIndexFloat(this.hoverX));
-            if (idx >= 0 && idx < this.rawCandles.length) this._emitHover(idx);
+            this.mouseX = t.clientX - rect.left;
+            this.mouseY = t.clientY - rect.top;
+            const idx = Math.round(this._xToIndexFloat(this.mouseX));
+            if (idx >= 0 && idx < this.displayCandles.length) {
+              this.hoveredIndex = idx;
+              this._emitHover(idx);
+            } else {
+              this.hoveredIndex = null;
+              this._emitHover(null);
+            }
             this._maybeLoadMoreHistory();
             this.requestDraw();
           }
         }
       }, { passive: false });
 
-      this.canvas.addEventListener('touchend', (e) => {
+      const finishTouch = (e) => {
         if (e.touches.length < 2) pinchState = null;
         if (e.touches.length === 0) {
-          if (!this.compact && this.activeTool !== 'cursor' && e.changedTouches[0]) {
+          if (!this.compact && this.compareSeries.length === 0 && this.activeTool !== 'cursor' && e.changedTouches[0]) {
             const t = e.changedTouches[0];
             window.dispatchEvent(new MouseEvent('mouseup', { clientX: t.clientX, clientY: t.clientY, bubbles: true }));
           }
           touchPan = null;
+          this.mouseX = null;
+          this.mouseY = null;
+          this.hoveredIndex = null;
+          this._emitHover(null);
+          this.requestDraw();
         }
-      }, { passive: true });
+      };
+      this.canvas.addEventListener('touchend', finishTouch, { passive: true });
+      this.canvas.addEventListener('touchcancel', finishTouch, { passive: true });
     }
 
     requestDraw() {
@@ -2450,14 +2522,15 @@
       ) {
         if (this.mouseY <= panes.mainBottom) {
           const hoverPrice = this._yToPrice(this.mouseY, yMin, yMax, panes.mainTop, panes.mainHeight);
+          const pillY = Math.max(panes.mainTop + 10, Math.min(panes.mainBottom - 10, this.mouseY));
           ctx.fillStyle = '#243247';
-          this._roundRect(ctx, plotW + 2, this.mouseY - 10, this.priceAxisWidth - 4, 20, 4);
+          this._roundRect(ctx, plotW + 2, pillY - 10, this.priceAxisWidth - 4, 20, 4);
           ctx.fill();
           ctx.fillStyle = '#f1f5f9';
           ctx.font = `600 ${this.compact ? 10 : 11}px ui-monospace, SFMono-Regular, Menlo, monospace`;
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
-          ctx.fillText(formatPrice(hoverPrice), plotW + 7, this.mouseY + 0.5);
+          ctx.fillText(formatPrice(hoverPrice), plotW + 7, pillY + 0.5);
         }
 
         if (this.hoveredIndex !== null && this.displayCandles[this.hoveredIndex]) {
@@ -3514,7 +3587,8 @@
         const line2 = `${bars} bars · ${dur}`;
         ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
         const tw = Math.max(ctx.measureText(line1).width, ctx.measureText(line2).width) + 18;
-        const cx = leftX + boxW / 2;
+        const rawCx = leftX + boxW / 2;
+        const cx = Math.max(tw / 2 + 4, Math.min(plotW - tw / 2 - 4, rawCx));
         const cy = bull ? Math.max(panes.mainTop + 22, topY - 22) : Math.min(panes.mainBottom - 22, topY + boxH + 22);
 
         ctx.fillStyle = bull ? mc.bullDark : mc.bearDark;
@@ -3936,14 +4010,15 @@
 
         if (this.mouseY <= panes.mainBottom) {
           const hp = yToPct(this.mouseY);
+          const pillY = Math.max(panes.mainTop + 10, Math.min(panes.mainBottom - 10, this.mouseY));
           ctx.fillStyle = '#243247';
-          this._roundRect(ctx, plotW + 2, this.mouseY - 10, this.priceAxisWidth - 4, 20, 4);
+          this._roundRect(ctx, plotW + 2, pillY - 10, this.priceAxisWidth - 4, 20, 4);
           ctx.fill();
           ctx.fillStyle = '#f1f5f9';
           ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
-          ctx.fillText(fmtPct(hp), plotW + 6, this.mouseY + 0.5);
+          ctx.fillText(fmtPct(hp), plotW + 6, pillY + 0.5);
         }
 
         if (this.hoveredIndex !== null && this.displayCandles[this.hoveredIndex]) {

@@ -7,7 +7,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function fmtMoney(val, showSign = false) {
@@ -46,8 +47,10 @@
   const CalcMath = {
     cashAndShares({ mode, price, qty, cashBudget, leverage = 1, feeBps = 0 }) {
       const P = Number(price);
-      const L = Math.max(1, Number(leverage) || 1);
-      const f = Math.max(0, Number(feeBps) || 0) / 10000;
+      const rawL = Number(leverage);
+      const L = Number.isFinite(rawL) && rawL >= 1 ? Math.min(100, rawL) : 1;
+      const rawF = Number(feeBps);
+      const f = Number.isFinite(rawF) ? Math.min(0.25, Math.max(0, rawF) / 10000) : 0;
       if (!Number.isFinite(P) || P <= 0) return { valid: false, error: 'Enter a valid stock price.' };
 
       if (mode === 'cash_to_shares') {
@@ -362,15 +365,18 @@
       const E = Number(entryPrice);
       const T = Number(targetPrice);
       const amt = Number(amount);
-      const L = Math.max(1, Number(leverage) || 1);
-      const f = Math.max(0, Number(feeBps) || 0) / 10000;
+      const rawL = Number(leverage);
+      const L = Number.isFinite(rawL) && rawL >= 1 ? Math.min(100, rawL) : 1;
+      const rawF = Number(feeBps);
+      const f = Number.isFinite(rawF) ? Math.min(0.25, Math.max(0, rawF) / 10000) : 0;
       const isShort = side === 'short';
 
       if (!Number.isFinite(E) || E <= 0) return { valid: false, error: 'Enter a valid entry price.' };
       if (!Number.isFinite(T) || T <= 0) return { valid: false, error: 'Enter a valid target price.' };
       if (!Number.isFinite(amt) || amt <= 0) return { valid: false, error: 'Enter shares or investment amount (> 0).' };
 
-      const shares = inputUnit === 'usd' ? amt / E : amt;
+      // In USD mode, "Investment ($)" represents initial margin/capital committed (matching cash_to_shares)
+      const shares = inputUnit === 'usd' ? (amt * L) / E : amt;
       const entryNotional = shares * E;
       const marginUsed = entryNotional / L;
       const exitNotional = shares * T;
@@ -385,16 +391,13 @@
       let goalResult = null;
       const G = Number(desiredProfit);
       if (Number.isFinite(G) && G > 0 && shares > 0) {
-        // netPnl = shares*(T - E) - f*shares*(E + T) = G  (long)
-        // T*(1 - f) = E*(1 + f) + G/shares
-        // short: netPnl = shares*(E - T) - f*shares*(E + T) = G => T*(1 + f) = E*(1 - f) - G/shares
         let neededPrice = null;
         if (!isShort) {
-          neededPrice = (E * (1 + f) + G / shares) / Math.max(1e-6, 1 - f);
+          neededPrice = f < 1 ? (E * (1 + f) + G / shares) / (1 - f) : -1;
         } else {
           neededPrice = (E * (1 - f) - G / shares) / (1 + f);
         }
-        if (neededPrice > 0) {
+        if (Number.isFinite(neededPrice) && neededPrice > 0) {
           goalResult = {
             reachable: true,
             desiredProfit: G,
@@ -404,7 +407,9 @@
         } else {
           goalResult = {
             reachable: false,
-            reason: `Max possible profit on this short is ${fmtMoney(entryNotional * (1 - f))} (stock to $0).`,
+            reason: isShort
+              ? `Max possible profit on this short is ${fmtMoney(Math.max(0, entryNotional * (1 - f)))} (stock to $0).`
+              : 'Desired profit is unreachable at this fee rate.',
           };
         }
       }
@@ -619,24 +624,24 @@
         symEl?.addEventListener('input', () => {
           this.liveLock[lockKey] = true;
           this._syncSymbolPrice(symEl, pxEl, lockKey, badgeEl);
-          onChange();
+          onChange('symbol');
         });
         symEl?.addEventListener('change', () => {
           const m = this._resolveMarket(symEl.value);
           if (m) symEl.value = m.isSpot ? m.ticker : m.id;
           this.liveLock[lockKey] = true;
           this._syncSymbolPrice(symEl, pxEl, lockKey, badgeEl);
-          onChange();
+          onChange('symbol');
         });
         pxEl?.addEventListener('input', () => {
           this.liveLock[lockKey] = false;
           this._updateLiveBadge(badgeEl, lockKey, this._resolveMarket(symEl.value));
-          onChange();
+          onChange('price');
         });
         badgeEl?.addEventListener('click', () => {
           this.liveLock[lockKey] = true;
           this._syncSymbolPrice(symEl, pxEl, lockKey, badgeEl);
-          onChange();
+          onChange('badge');
         });
       };
 
@@ -687,10 +692,11 @@
           return;
         }
         this.app.setLayout('portfolio');
+        this.app._resetHoldingForm?.();
         this.app.setHoldingFormOpen?.(true);
-        this.app.el.holdingSymbolInput.value = m.id;
+        this.app.el.holdingSymbolInput.value = m.isSpot ? m.ticker : m.id;
         this.app.el.holdingSide.value = 'long';
-        this.app.el.holdingQty.value = Number(res.exactShares.toFixed(4));
+        this.app.el.holdingQty.value = Number(res.exactShares.toPrecision(6));
         this.app.el.holdingAvgPrice.value = rawPxString(res.price);
         this.app.el.holdingQty.focus();
       });
@@ -825,13 +831,13 @@
         if (!Number.isFinite(entry) || !Number.isFinite(stop) || entry <= 0) return;
         const r = Math.abs(entry - stop);
         if (r <= 0) return;
-        const tgt = this.state.riskSide === 'short' ? Math.max(0.01, entry - r * mult) : entry + r * mult;
+        const tgt = this.state.riskSide === 'short' ? Math.max(entry * 1e-6, entry - r * mult) : entry + r * mult;
         e.riskTarget.value = rawPxString(tgt);
         this.renderRisk();
       });
 
-      wirePriceField(e.riskSym, e.riskEntry, 'risk', e.riskLiveBadge, () => {
-        this._autoAdjustRiskStopTarget();
+      wirePriceField(e.riskSym, e.riskEntry, 'risk', e.riskLiveBadge, (src) => {
+        if (src !== 'price') this._autoAdjustRiskStopTarget();
         this.renderRisk();
       });
       [e.riskAcct, e.riskVal, e.riskStop, e.riskTarget, e.riskLev].forEach((el) =>
@@ -862,14 +868,16 @@
         const entry = parseFloat(e.targetEntry.value);
         if (!Number.isFinite(entry) || entry <= 0) return;
         const pct = parseFloat(btn.dataset.move) / 100;
-        e.targetExit.value = rawPxString(Math.max(0.01, entry * (1 + pct)));
+        e.targetExit.value = rawPxString(Math.max(entry * 1e-6, entry * (1 + pct)));
         this.renderTarget();
       });
 
-      wirePriceField(e.targetSym, e.targetEntry, 'target', e.targetLiveBadge, () => {
-        const entry = parseFloat(e.targetEntry.value);
-        if (Number.isFinite(entry) && entry > 0) {
-          e.targetExit.value = rawPxString(entry * 1.2);
+      wirePriceField(e.targetSym, e.targetEntry, 'target', e.targetLiveBadge, (src) => {
+        if (src !== 'price') {
+          const entry = parseFloat(e.targetEntry.value);
+          if (Number.isFinite(entry) && entry > 0) {
+            e.targetExit.value = rawPxString(entry * (this.state.targetSide === 'short' ? 0.8 : 1.2));
+          }
         }
         this.renderTarget();
       });
@@ -940,28 +948,29 @@
       const holdMkt = firstHolding ? this.app.markets.get(firstHolding.symbol) : null;
 
       // Seed defaults cleanly
+      const dispSym = (m) => (m ? (m.isSpot ? m.ticker : m.id) : '');
       if (primary) {
-        this.el.cashSym.value = primary.id;
+        this.el.cashSym.value = dispSym(primary);
         this.el.cashPrice.value = rawPxString(primary.price);
 
-        this.el.swapBuySym.value = primary.id;
+        this.el.swapBuySym.value = dispSym(primary);
         this.el.swapBuyPrice.value = rawPxString(primary.price);
 
-        this.el.riskSym.value = primary.id;
+        this.el.riskSym.value = dispSym(primary);
         this.el.riskEntry.value = rawPxString(primary.price);
         this.el.riskStop.value = rawPxString(primary.price * 0.95);
         this.el.riskTarget.value = rawPxString(primary.price * 1.10);
 
-        this.el.targetSym.value = holdMkt ? holdMkt.id : primary.id;
+        this.el.targetSym.value = holdMkt ? dispSym(holdMkt) : dispSym(primary);
         this.el.targetEntry.value = rawPxString(firstHolding ? firstHolding.avgPrice : primary.price);
         if (firstHolding) {
           this.liveLock.target = false;
           this.el.targetAmt.value = String(firstHolding.qty);
         }
         const tBase = firstHolding ? firstHolding.avgPrice : primary.price;
-        this.el.targetExit.value = rawPxString(tBase * 1.25);
+        this.el.targetExit.value = rawPxString(tBase * (this.state.targetSide === 'short' ? 0.75 : 1.25));
 
-        this.el.dcaSym.value = holdMkt ? holdMkt.id : primary.id;
+        this.el.dcaSym.value = holdMkt ? dispSym(holdMkt) : dispSym(primary);
         this.el.dcaBuyPrice.value = rawPxString((holdMkt || primary).price);
         if (firstHolding) {
           this.el.dcaCurQty.value = String(firstHolding.qty);
@@ -973,7 +982,7 @@
 
       const sellSeed = (holdMkt && holdMkt.id !== primary?.id) ? holdMkt : secondary;
       if (sellSeed) {
-        this.el.swapSellSym.value = sellSeed.id;
+        this.el.swapSellSym.value = dispSym(sellSeed);
         this.el.swapSellPrice.value = rawPxString(sellSeed.price);
       }
 
@@ -1023,7 +1032,7 @@
         e.targetSym.value = dispId;
         this.liveLock.target = true;
         this._syncSymbolPrice(e.targetSym, e.targetEntry, 'target', e.targetLiveBadge);
-        e.targetExit.value = rawPxString(m.price * 1.25);
+        e.targetExit.value = rawPxString(m.price * (this.state.targetSide === 'short' ? 0.75 : 1.25));
       }
       this.renderAll();
     }
@@ -1086,15 +1095,20 @@
         });
       };
 
+      const dispHoldingSym = (h) => {
+        const m = this.app.markets.get(h.symbol);
+        return m && m.isSpot ? m.ticker : h.symbol;
+      };
+
       build(this.el.swapHoldingsPills, 'Sell from Portfolio', (h) => {
-        this.el.swapSellSym.value = h.symbol;
+        this.el.swapSellSym.value = dispHoldingSym(h);
         this.liveLock.swapSell = true;
         this._syncSymbolPrice(this.el.swapSellSym, this.el.swapSellPrice, 'swapSell', this.el.swapSellLiveBadge);
         this.renderSwap();
       });
 
       build(this.el.dcaHoldingsPills, 'Load Holding', (h) => {
-        this.el.dcaSym.value = h.symbol;
+        this.el.dcaSym.value = dispHoldingSym(h);
         this.el.dcaCurQty.value = String(h.qty);
         this.el.dcaCurAvg.value = rawPxString(h.avgPrice);
         this.liveLock.dca = true;
@@ -1103,7 +1117,7 @@
       });
 
       build(this.el.targetHoldingsPills, 'Load Holding', (h) => {
-        this.el.targetSym.value = h.symbol;
+        this.el.targetSym.value = dispHoldingSym(h);
         this.state.targetSide = h.side || 'long';
         this.state.targetUnit = 'shares';
         this.el.targetSideSeg?.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.side === this.state.targetSide));
@@ -1115,7 +1129,7 @@
         const m = this.app.markets.get(h.symbol);
         this._updateLiveBadge(this.el.targetLiveBadge, 'target', m);
         const refPx = m ? m.price : h.avgPrice;
-        this.el.targetExit.value = rawPxString(refPx * 1.25);
+        this.el.targetExit.value = rawPxString(refPx * (this.state.targetSide === 'short' ? 0.75 : 1.25));
         this.renderTarget();
       });
     }
@@ -1149,9 +1163,9 @@
         ? `Whole shares: <strong>${res.wholeShares.toLocaleString('en-US')} sh</strong> (${fmtMoney(res.wholeCashUsed)}) · Leftover cash: <strong>${fmtMoney(res.leftoverCash)}</strong>`
         : `${res.leverage > 1 ? `${res.leverage}× margin ${fmtMoney(res.marginReq)} on ${fmtMoney(res.notional)} notional` : `1× spot notional ${fmtMoney(res.notional)}`}${res.fee > 0 ? ` + ${fmtMoney(res.fee)} fee` : ''}`;
 
-      // Portfolio weight context
+      // Portfolio weight context (long holdings only so shorts aren't counted as positive long exposure)
       const pf = this.app._computePortfolioStats();
-      const existing = m ? this.app.prefs.holdings.filter((h) => h.symbol === m.id) : [];
+      const existing = m ? this.app.prefs.holdings.filter((h) => h.symbol === m.id && h.side !== 'short') : [];
       const existingQty = existing.reduce((s, h) => s + h.qty, 0);
       const newPfTotal = pf.totalValue + res.notional;
       const newWeight = newPfTotal > 0 ? ((res.notional + (m ? existingQty * m.price : 0)) / newPfTotal) * 100 : null;
@@ -1242,8 +1256,8 @@
         ? `${fmtShares(res.sellShares)} shares of ${sellT}`
         : `${fmtShares(res.buyShares)} shares of ${buyT}`;
       const heroSub = isBuyToSell
-        ? `Whole shares to sell: <strong>${res.wholeSellShares.toLocaleString('en-US')} ${sellT}</strong> (leaves <strong>${fmtMoney(res.residualCash)}</strong> leftover cash)`
-        : `Whole shares you can buy: <strong>${res.wholeBuyShares.toLocaleString('en-US')} ${buyT}</strong> (leaves <strong>${fmtMoney(res.residualCash)}</strong> leftover cash)`;
+        ? `Whole shares to sell: <strong>${res.wholeSellShares.toLocaleString('en-US')} ${escHtml(sellT)}</strong> (leaves <strong>${fmtMoney(res.residualCash)}</strong> leftover cash)`
+        : `Whole shares you can buy: <strong>${res.wholeBuyShares.toLocaleString('en-US')} ${escHtml(buyT)}</strong> (leaves <strong>${fmtMoney(res.residualCash)}</strong> leftover cash)`;
 
       let holdingHtml = '';
       if (res.holdingImpact) {

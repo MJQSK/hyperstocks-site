@@ -376,6 +376,7 @@ body.platform-ios.ios-compact .val-grid {
   gap: 8px;
 }
 
+body.platform-ios.ios-compact .ins-two-col,
 body.platform-ios.ios-compact .insights-two-col {
   grid-template-columns: 1fr !important;
   gap: 12px;
@@ -752,6 +753,7 @@ body.platform-ios.device-duo-unfolded.duo-landscape .calc-two-col {
   gap: 20px; /* Natural visual gutter across the center fold hinge */
 }
 
+body.platform-ios.device-duo-unfolded.duo-landscape .ins-two-col,
 body.platform-ios.device-duo-unfolded.duo-landscape .insights-two-col {
   gap: 20px;
 }
@@ -803,10 +805,10 @@ body.platform-ios.device-ipad .legend-val {
 
 /* Never allow titlebar status pills, portfolio stats, or range badges to wrap on iOS/iPadOS */
 body.platform-ios .status-pill,
-body.platform-ios .market-count-pill,
+body.platform-ios #marketCountPill,
 body.platform-ios .pb-section,
 body.platform-ios .pb-val,
-body.platform-ios .data-source-badge {
+body.platform-ios #dataSourceBadge {
   white-space: nowrap;
   flex-shrink: 0;
 }

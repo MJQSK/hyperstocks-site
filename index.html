@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>HyperStocks: 24/7 Equity Perpetuals &amp; Live Portfolio App</title>
   <meta name="description" content="Free 24/7 market terminal and live mark-to-market portfolio app powered by Hyperliquid HIP-3 equity perpetuals. Web, macOS, Windows, and Android. No login, no wallet, no ads." />
   <meta property="og:type" content="website" />
@@ -10,7 +10,7 @@
   <meta property="og:site_name" content="HyperStocks" />
   <meta property="og:title" content="HyperStocks: 24/7 Equity Perpetuals &amp; Live Portfolio App" />
   <meta property="og:description" content="Free cross-platform 24/7 market terminal and live mark-to-market portfolio tracker for Web, macOS, Windows, and Android. No login, no wallet, no ads." />
-  <meta property="og:image" content="https://mjqsk.github.io/hyperstocks-site/og-preview.png?v=1797599473" />
+  <meta property="og:image" content="https://mjqsk.github.io/hyperstocks-site/og-preview.png?v=97109b45ca" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
@@ -18,18 +18,18 @@
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="HyperStocks: 24/7 Equity Perpetuals &amp; Live Portfolio App" />
   <meta name="twitter:description" content="Free cross-platform 24/7 market terminal and live mark-to-market portfolio tracker for Web, macOS, Windows, and Android. No login, no wallet, no ads." />
-  <meta name="twitter:image" content="https://mjqsk.github.io/hyperstocks-site/og-preview.png?v=1797599473" />
+  <meta name="twitter:image" content="https://mjqsk.github.io/hyperstocks-site/og-preview.png?v=97109b45ca" />
   <meta name="theme-color" content="#0b1019" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="canonical" href="https://mjqsk.github.io/hyperstocks-site/" />
   <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="apple-touch-icon" href="icon-1024.png" />
+  <link rel="apple-touch-icon" href="icon-512.png" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23090d14'/%3E%3Crect x='4' y='10' width='3.2' height='8' rx='1' fill='%2300d395'/%3E%3Crect x='10.4' y='7' width='3.2' height='7' rx='1' fill='%23ff4d6d'/%3E%3Crect x='16.8' y='4' width='3.2' height='9' rx='1' fill='%2350e3c2'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="styles.css?v=1797599473" />
-  <link rel="stylesheet" href="mobile.css?v=1797599473" />
-  <link rel="stylesheet" href="web-downloads.css?v=1797599473" />
+  <link rel="stylesheet" href="styles.css?v=02c4d888bf" />
+  <link rel="stylesheet" href="mobile.css?v=551276e3c6" />
+  <link rel="stylesheet" href="web-downloads.css?v=6a38fbeb6b" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -95,7 +95,7 @@
         </button>
         <button id="btnLegalDisclosure" class="icon-btn web-legal-btn" title="View Legal Disclosure, Risk Warning &amp; Terms">Legal</button>
         <a href="support.html" class="icon-btn" title="About HyperStocks, Downloads &amp; Support" style="text-decoration:none;font-size:12px;font-weight:700">?</a>
-        <button id="btnRefresh" class="icon-btn" title="Refresh Markets & Reconnect (⌘R)">
+        <button id="btnRefresh" class="icon-btn" title="Refresh Markets & Reconnect (⌘R)" aria-label="Refresh markets and reconnect">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             <polyline points="21 3 21 9 15 9"/>
@@ -114,7 +114,7 @@
             <line x1="21" y1="21" x2="16.65" y2="16.65"/>
           </svg>
           <input id="searchInput" type="text" placeholder="Search stock, ticker, DEX...  ⌘K" autocomplete="off" spellcheck="false" />
-          <button id="btnClearSearch" class="clear-btn hidden" title="Clear search">×</button>
+          <button id="btnClearSearch" class="clear-btn hidden" title="Clear search" aria-label="Clear search">×</button>
         </div>
 
         <div class="tab-bar" id="categoryTabs">
@@ -330,7 +330,7 @@
         <div id="drawingToolsPopover" class="indicators-popover draw-popover hidden">
           <div class="ind-pop-header">
             <span><strong>✎ Chart Drawing Tools</strong> <em style="color:var(--text-muted);font-style:normal;font-size:11px;margin-left:6px">Click-drag or click 2 points · Drag any shape/handle to edit</em></span>
-            <button id="btnCloseDrawPop" class="close-x">×</button>
+            <button id="btnCloseDrawPop" class="close-x" aria-label="Close drawing tools menu">×</button>
           </div>
           <div class="draw-pop-grid">
             <div class="ind-group">
@@ -1523,7 +1523,7 @@
           </button>
         </div>
         <div class="ios-about-footer">
-          HyperStocks v3.8.5 · Not-for-profit educational &amp; teaching resource only, not financial advice.<br />
+          HyperStocks v3.8.6 · Not-for-profit educational &amp; teaching resource only, not financial advice.<br />
           <button type="button" id="btnIosLegalLink" style="background:none;border:none;color:#50e3c2;text-decoration:underline;font-size:11px;cursor:pointer;padding:2px 0;margin:2px 0">View Legal Disclosure &amp; Terms</button><br />
           © 2026 Matthew Quinn. All rights reserved.
         </div>
@@ -1534,11 +1534,11 @@
     <div id="toastContainer" class="toast-container"></div>
   </div>
 
-  <script src="config.js?v=1797599473"></script>
-  <script defer src="web-downloads.js?v=1797599473"></script>
-  <script defer src="chart.js?v=1797599473"></script>
-  <script defer src="hyperliquid.js?v=1797599473"></script>
-  <script defer src="tools.js?v=1797599473"></script>
-  <script defer src="app.js?v=1797599473"></script>
+  <script src="config.js?v=ea8b0175fa"></script>
+  <script defer src="web-downloads.js?v=c17da0f871"></script>
+  <script defer src="chart.js?v=28bd430c99"></script>
+  <script defer src="hyperliquid.js?v=669ce15a29"></script>
+  <script defer src="tools.js?v=3086b2d641"></script>
+  <script defer src="app.js?v=370d35b9a5"></script>
 </body>
 </html>

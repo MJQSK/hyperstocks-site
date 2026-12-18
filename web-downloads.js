@@ -20,10 +20,10 @@
   }
 
   function openDownloadsModal() {
-    var overlay = document.getElementById('hsLegalGate');
+    var overlay = document.getElementById('hsDownloadsModal');
     if (!overlay) {
       overlay = document.createElement('div');
-      overlay.id = 'hsLegalGate';
+      overlay.id = 'hsDownloadsModal';
       overlay.className = 'hs-legal-backdrop hidden';
       document.body.appendChild(overlay);
     }
@@ -86,13 +86,23 @@
 
     var closeModal = function () {
       overlay.classList.add('hidden');
-      setLocked(false);
+      document.removeEventListener('keydown', onEsc);
+      overlay.onclick = null;
+      var legalEl = document.getElementById('hsLegalGate');
+      var legalStillOpen = legalEl && !legalEl.classList.contains('hidden');
+      if (!legalStillOpen) setLocked(false);
     };
+    var onEsc = function (ev) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeModal();
+      }
+    };
+    document.addEventListener('keydown', onEsc);
     var btnClose = document.getElementById('hsDlClose');
     if (btnClose) btnClose.addEventListener('click', closeModal);
     overlay.onclick = function (ev) {
       if (ev.target === overlay) {
-        overlay.onclick = null;
         closeModal();
       }
     };
@@ -114,11 +124,16 @@
 
     var card = document.getElementById('webSidebarDownloadCard');
     var dismissBtn = document.getElementById('btnDismissSidebarDl');
-    try { window.sessionStorage.removeItem('hsHideSidebarDlCard'); } catch (_) {}
+    try {
+      if (card && window.sessionStorage.getItem('hsHideSidebarDlCard') === '1') {
+        card.classList.add('hidden');
+      }
+    } catch (_) {}
     if (dismissBtn && card) {
       dismissBtn.addEventListener('click', function (e) {
         e.preventDefault();
         card.classList.add('hidden');
+        try { window.sessionStorage.setItem('hsHideSidebarDlCard', '1'); } catch (_) {}
       });
     }
   }

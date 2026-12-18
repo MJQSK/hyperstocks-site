@@ -158,6 +158,7 @@
         deviceOverride: 'auto', // 'auto' | 'iphone' | 'duo-folded' | 'duo-unfolded' | 'ipad'
         colorScheme: 'west', // 'west' (green up / red down) | 'asia' (red up / green down)
         changeBasis: 'close4pm', // 'close4pm' (vs 4:00 PM ET close) | '24h' (Hyperliquid rolling 24h UTC)
+        legalConsentVersion: null,
       };
 
       // Adaptive iOS / iPadOS / iPhone Duo hardware profile state
@@ -208,12 +209,18 @@
       this.pfPerfSignature = null;
       this.pfPerfHoverIdx = null;
       this._pfPerfSeq = 0;
+      this._pfPerfLoading = false;
+      this._initialMarketsLoaded = false;
+      this._fundamentalSeq = 0;
+      this._4pmFailedAt = new Map();
+      this._holdingsRowCache = new Map();
     }
 
     async init() {
       const isWebBrowser =
         !window.webkit?.messageHandlers?.hlInfo &&
         (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+      const isAndroidUA = /Android/i.test(navigator.userAgent || '');
       if (/Win/i.test(navigator.platform || navigator.userAgent) || isWebBrowser) {
         document.body.classList.add('platform-win');
       }
@@ -222,15 +229,30 @@
       }
       if (
         !window.HS_STATIC_WEB &&
+        !isAndroidUA &&
         window.location.protocol === 'http:' &&
         (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')
       ) {
+        const localTokenHeaders = () => (window.__HS_API_TOKEN ? { 'X-HS-Token': window.__HS_API_TOKEN } : {});
         // Keepalive ping for Windows desktop host auto-shutdown on window close
-        setInterval(() => { fetch('/api/ping').catch(() => {}); }, 4000);
+        setInterval(() => {
+          fetch('/api/ping', { headers: localTokenHeaders() }).catch(() => {});
+        }, 4000);
         window.addEventListener('beforeunload', () => {
-          try { navigator.sendBeacon('/api/closing'); } catch (_) {}
+          try {
+            fetch('/api/closing', { method: 'POST', headers: localTokenHeaders(), keepalive: true }).catch(() => {});
+          } catch (_) {}
         });
       }
+      const flushPrefsNow = () => {
+        if (this._saveTimer) {
+          clearTimeout(this._saveTimer);
+          this._saveTimer = null;
+          try { saveNativePrefs(this.prefs); } catch (_) {}
+        }
+      };
+      window.addEventListener('pagehide', flushPrefsNow);
+      window.addEventListener('beforeunload', flushPrefsNow);
       this._cacheDOM();
       this._initLegalGateEarly();
       await this._restorePrefs();
@@ -251,7 +273,9 @@
       await this.loadMarkets(true);
 
       // Periodic refresh of 24h volume, OI, funding, prevDayPx + 23/5 session pill & 4PM close rollover
-      this._refreshTimer = setInterval(() => this.loadMarkets(false), 15_000);
+      this._refreshTimer = setInterval(() => {
+        if (!document.hidden) this.loadMarkets(false);
+      }, 15_000);
       this._sessionTimer = setInterval(() => {
         this._renderSessionPills();
         if (this.prefs.changeBasis === 'close4pm') {
@@ -544,9 +568,29 @@
       }
       if (typeof saved.showBook === 'boolean') this.prefs.showBook = saved.showBook;
       if (Array.isArray(saved.gridPanes) && saved.gridPanes.length === 4) this.prefs.gridPanes = saved.gridPanes;
-      if (Array.isArray(saved.alerts)) this.prefs.alerts = saved.alerts;
+      if (Array.isArray(saved.alerts)) {
+        this.prefs.alerts = saved.alerts
+          .filter((a) => a && typeof a.symbol === 'string' && Number.isFinite(Number(a.price)) && Number(a.price) > 0)
+          .map((a) => ({
+            id: typeof a.id === 'string' && a.id ? a.id : `al-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            symbol: a.symbol,
+            price: Number(a.price),
+            direction: a.direction === 'below' ? 'below' : 'above',
+          }));
+      }
       if (saved.drawings && typeof saved.drawings === 'object') this.prefs.drawings = saved.drawings;
-      if (Array.isArray(saved.holdings)) this.prefs.holdings = saved.holdings;
+      if (Array.isArray(saved.holdings)) {
+        this.prefs.holdings = saved.holdings
+          .filter((h) => h && typeof h.symbol === 'string' && Number.isFinite(Number(h.qty)) && Number(h.qty) > 0 && Number.isFinite(Number(h.avgPrice)) && Number(h.avgPrice) > 0)
+          .map((h) => ({
+            id: typeof h.id === 'string' && h.id ? h.id : `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            symbol: h.symbol,
+            side: h.side === 'short' ? 'short' : 'long',
+            qty: Number(h.qty),
+            avgPrice: Number(h.avgPrice),
+            note: typeof h.note === 'string' ? h.note : '',
+          }));
+      }
       if (['auto', 'iphone', 'duo-folded', 'duo-unfolded', 'ipad'].includes(saved.deviceOverride)) {
         this.prefs.deviceOverride = saved.deviceOverride;
       }
@@ -555,6 +599,9 @@
       }
       if (saved.changeBasis === 'close4pm' || saved.changeBasis === '24h') {
         this.prefs.changeBasis = saved.changeBasis;
+      }
+      if (typeof saved.legalConsentVersion === 'string' || saved.legalConsentVersion === null) {
+        this.prefs.legalConsentVersion = saved.legalConsentVersion;
       }
     }
 
@@ -709,6 +756,9 @@
         const m = this.markets.get(id);
         if (!m || m.category === 'crypto') return;
         if (m.close4pmKey === target.startMs && Number.isFinite(m.close4pmPx) && m.close4pmPx > 0) return;
+        const failKey = `${id}|${target.startMs}`;
+        const failedAt = this._4pmFailedAt.get(failKey);
+        if (failedAt && Date.now() - failedAt < 5 * 60_000) return;
         seen.add(id);
         ordered.push(id);
       };
@@ -738,7 +788,10 @@
           const m = this.markets.get(id);
           if (!m) continue;
           const res = await fetchUs4pmClose(id, m.price, m.category);
-          if (!res || !Number.isFinite(res.closePx) || res.closePx <= 0) continue;
+          if (!res || !Number.isFinite(res.closePx) || res.closePx <= 0) {
+            this._4pmFailedAt.set(`${id}|${target.startMs}`, Date.now());
+            continue;
+          }
           const cur = this.markets.get(id);
           if (!cur) continue;
           cur.close4pmPx = res.closePx;
@@ -967,6 +1020,7 @@
       this.el.btnInsAddPortfolio?.addEventListener('click', () => {
         const m = this.markets.get(this.prefs.activeSymbol);
         this.setLayout('portfolio');
+        this._resetHoldingForm();
         this.setHoldingFormOpen(true);
         if (m) {
           this.el.holdingSymbolInput.value = m.isSpot ? m.ticker : m.id;
@@ -997,6 +1051,7 @@
       this.el.btnQuickAddHolding.addEventListener('click', () => {
         const m = this.markets.get(this.prefs.activeSymbol);
         this.setLayout('portfolio');
+        this._resetHoldingForm();
         this.setHoldingFormOpen(true);
         if (m) {
           this.el.holdingSymbolInput.value = m.isSpot ? m.ticker : m.id;
@@ -1054,6 +1109,7 @@
       this.el.btnAlertToggle.addEventListener('click', (e) => {
         e.stopPropagation();
         const willOpen = this.el.alertPopover.classList.contains('hidden');
+        this._closeAllChartPopovers('alert');
         this.el.alertPopover.classList.toggle('hidden', !willOpen);
         if (willOpen) {
           const m = this.markets.get(this.prefs.activeSymbol);
@@ -1147,10 +1203,7 @@
       // Indicators quick toolbar & fx menu
       this.el.btnIndicatorsMenu?.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.el.drawingToolsPopover?.classList.add('hidden');
-        this.el.btnDrawMenu?.classList.remove('open');
-        this.el.comparePopover?.classList.add('hidden');
-        this.el.btnCompareMenu?.classList.remove('open');
+        this._closeAllChartPopovers('indicators');
         const willOpen = this.el.indicatorsPopover.classList.contains('hidden');
         this.el.indicatorsPopover.classList.toggle('hidden', !willOpen);
         this.el.btnIndicatorsMenu.classList.toggle('open', willOpen);
@@ -1164,10 +1217,7 @@
       // Drawing Tools Popover Menu
       this.el.btnDrawMenu?.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.el.indicatorsPopover?.classList.add('hidden');
-        this.el.btnIndicatorsMenu?.classList.remove('open');
-        this.el.comparePopover?.classList.add('hidden');
-        this.el.btnCompareMenu?.classList.remove('open');
+        this._closeAllChartPopovers('draw');
         const willOpen = this.el.drawingToolsPopover.classList.contains('hidden');
         this.el.drawingToolsPopover.classList.toggle('hidden', !willOpen);
         this.el.btnDrawMenu.classList.toggle('open', willOpen);
@@ -1521,7 +1571,7 @@
             if (this.prefs.layout === 'single') {
               this.mainChart?.resize();
             } else if (this.prefs.layout === 'grid') {
-              this.gridPanes.forEach((p) => p.chart?.resize());
+              this.gridControllers.forEach((p) => p.chart?.resize());
             } else if (this.prefs.layout === 'portfolio') {
               this._drawPortfolioPerfChart();
               this._renderPortfolioDonut(this._computePortfolioStats());
@@ -1535,7 +1585,7 @@
           if (this.prefs.layout === 'single') {
             this.mainChart?.resize();
           } else if (this.prefs.layout === 'grid') {
-            this.gridPanes.forEach((p) => p.chart?.resize());
+            this.gridControllers.forEach((p) => p.chart?.resize());
           } else if (this.prefs.layout === 'insights' && this.insightsSubTab === 'overview' && this.activeInsights) {
             this._renderEpsChart(this.activeInsights);
           } else if (this.prefs.layout === 'portfolio') {
@@ -1545,13 +1595,71 @@
         }, 120);
       });
 
+      // Delegated click handler on Live Holdings table (bound once so WS ticks never drop clicks!)
+      this.el.holdingsTableBody?.addEventListener('click', (e) => {
+        const infoBtn = e.target.closest('button[data-info]');
+        if (infoBtn) {
+          e.stopPropagation();
+          this.prefs.activeSymbol = infoBtn.dataset.info;
+          this.setLayout('insights');
+          return;
+        }
+        const editBtn = e.target.closest('button[data-edit]');
+        if (editBtn) {
+          e.stopPropagation();
+          const h = this.prefs.holdings.find((x) => x.id === editBtn.dataset.edit);
+          if (!h) return;
+          this.el.holdingEditId.value = h.id;
+          const hm = this.markets.get(h.symbol);
+          this.el.holdingSymbolInput.value = hm?.isSpot ? hm.ticker : h.symbol;
+          this.el.holdingSide.value = h.side;
+          this.el.holdingQty.value = h.qty;
+          this.el.holdingAvgPrice.value = h.avgPrice;
+          this.el.holdingNote.value = h.note || '';
+          this.el.pfFormTitle.textContent = `Edit ${this._shortTicker(h.symbol)} Holding`;
+          this.el.btnSubmitHolding.textContent = 'Save Changes';
+          this.el.btnCancelEdit.classList.remove('hidden');
+          this.setHoldingFormOpen(true);
+          this.el.holdingQty.focus();
+          return;
+        }
+        const delBtn = e.target.closest('button[data-del]');
+        if (delBtn) {
+          e.stopPropagation();
+          const id = delBtn.dataset.del;
+          this.prefs.holdings = this.prefs.holdings.filter((x) => x.id !== id);
+          if (this.el.holdingEditId.value === id) this._resetHoldingForm();
+          this._persistPrefs();
+          this.renderPortfolio(true);
+          this.showToast('Holding removed');
+          return;
+        }
+        const tr = e.target.closest('tr[data-symbol]');
+        if (tr) {
+          this.prefs.activeSymbol = tr.dataset.symbol;
+          this.setLayout('single');
+        }
+      });
+
       // Global keyboard shortcuts
       window.addEventListener('keydown', (e) => {
+        if (document.body.classList.contains('hs-legal-locked')) {
+          if (e.key === 'Escape' && this._hasLegalConsent()) {
+            const overlay = document.getElementById('hsLegalGate');
+            if (overlay && !overlay.classList.contains('hidden')) {
+              overlay.classList.add('hidden');
+              this._setAppLegalLocked(false);
+            }
+          }
+          return;
+        }
+
         const isTyping =
           document.activeElement &&
           (document.activeElement.tagName === 'INPUT' ||
             document.activeElement.tagName === 'TEXTAREA' ||
-            document.activeElement.tagName === 'SELECT');
+            document.activeElement.tagName === 'SELECT' ||
+            document.activeElement.isContentEditable);
 
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
           e.preventDefault();
@@ -1574,19 +1682,14 @@
           return;
         }
 
-        if (e.key === '/') {
+        if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
           e.preventDefault();
           this.el.searchInput.focus();
         } else if (e.key === 'Escape') {
-          this.el.alertPopover.classList.add('hidden');
-          this.el.indicatorsPopover?.classList.add('hidden');
-          this.el.btnIndicatorsMenu?.classList.remove('open');
-          this.el.drawingToolsPopover?.classList.add('hidden');
-          this.el.btnDrawMenu?.classList.remove('open');
-          this.el.comparePopover?.classList.add('hidden');
-          this.el.btnCompareMenu?.classList.remove('open');
+          this.el.iosModeSheet?.classList.add('hidden');
+          this._closeAllChartPopovers();
           this.mainChart?.setActiveTool('cursor');
-        } else if (this.prefs.layout === 'single') {
+        } else if (this.prefs.layout === 'single' && !e.metaKey && !e.ctrlKey && !e.altKey) {
           const k = e.key.toLowerCase();
           if (k === 't') this.mainChart?.setActiveTool('trendline');
           else if (k === 'r') this.mainChart?.setActiveTool('ray');
@@ -1683,11 +1786,17 @@
           this._persistPrefs();
         },
         onRequestMoreHistory: async (oldestTs) => {
+          const seq = this._loadSeq;
+          const sym = this.prefs.activeSymbol;
+          const tf = this.prefs.interval;
           try {
-            const older = await fetchCandles(this.prefs.activeSymbol, this.prefs.interval, oldestTs - 1, 260, false);
+            const older = await fetchCandles(sym, tf, oldestTs - 1, 260, false);
+            if (seq !== this._loadSeq || this.prefs.activeSymbol !== sym || this.prefs.interval !== tf) return;
             this.mainChart.prependCandles(older);
           } catch (_) {
-            this.mainChart.prependCandles([]);
+            if (seq === this._loadSeq && this.prefs.activeSymbol === sym && this.prefs.interval === tf) {
+              this.mainChart.prependCandles([]);
+            }
           }
         },
       });
@@ -1852,21 +1961,26 @@
           if (fallback) this.prefs.activeSymbol = fallback.id;
         }
 
+        const needsBootstrap = isInitial || !this._initialMarketsLoaded;
+        this._initialMarketsLoaded = true;
+
         this.renderMarketList();
         this._renderActiveHeader();
         this.renderPortfolio(true);
 
-        if (isInitial) {
-          let subscribedMainMids = false;
-          for (const d of activeDexs) {
-            if (d.name === 'spot') {
-              if (!subscribedMainMids) {
-                this.dexMidSubs.push(this.ws.subscribe({ type: 'allMids' }));
-                subscribedMainMids = true;
+        if (needsBootstrap) {
+          if (this.dexMidSubs.length === 0) {
+            let subscribedMainMids = false;
+            for (const d of activeDexs) {
+              if (d.name === 'spot') {
+                if (!subscribedMainMids) {
+                  this.dexMidSubs.push(this.ws.subscribe({ type: 'allMids' }));
+                  subscribedMainMids = true;
+                }
+              } else {
+                const key = this.ws.subscribe({ type: 'allMids', dex: d.name });
+                this.dexMidSubs.push(key);
               }
-            } else {
-              const key = this.ws.subscribe({ type: 'allMids', dex: d.name });
-              this.dexMidSubs.push(key);
             }
           }
 
@@ -1899,7 +2013,7 @@
         .filter((m) => !(m.category === 'crypto' && !m.isSpot))
         .sort((a, b) => b.dayNtlVlm - a.dayNtlVlm);
       this.el.hip3StockOptions.innerHTML = sorted
-        .map((m) => `<option value="${m.isSpot ? m.ticker : m.id}">${m.ticker} (${m.dex})${m.companyName ? ' - ' + m.companyName : ''} · $${formatPrice(m.price)}</option>`)
+        .map((m) => `<option value="${escHtml(m.isSpot ? m.ticker : m.id)}">${escHtml(m.ticker)} (${escHtml(m.dex)})${m.companyName ? ' - ' + escHtml(m.companyName) : ''} · $${formatPrice(m.price)}</option>`)
         .join('');
     }
 
@@ -2135,6 +2249,9 @@
       this._syncFundamentalContextForChart(symbol);
 
       const labelDesc = rangeKey ? `${rangeKey} range` : this.prefs.interval;
+      this._compareSeq++;
+      this.mainChart.setCompareSeries([]);
+      this._renderCompareLegendBar(null);
       this.mainChart.setStatusMessage(`Loading ${this._shortTicker(symbol)} (${labelDesc})...`);
       this.mainChart.setCandles([], { resetView: true });
 
@@ -2174,12 +2291,27 @@
 
     // MARK: Multi-Asset Chart Compare (Up to 10 Total: Base + 9 Overlays)
 
+    _closeAllChartPopovers(except = null) {
+      if (except !== 'alert') {
+        this.el.alertPopover?.classList.add('hidden');
+      }
+      if (except !== 'indicators') {
+        this.el.indicatorsPopover?.classList.add('hidden');
+        this.el.btnIndicatorsMenu?.classList.remove('open');
+      }
+      if (except !== 'draw') {
+        this.el.drawingToolsPopover?.classList.add('hidden');
+        this.el.btnDrawMenu?.classList.remove('open');
+      }
+      if (except !== 'compare') {
+        this.el.comparePopover?.classList.add('hidden');
+        this.el.btnCompareMenu?.classList.remove('open');
+      }
+    }
+
     _openComparePopover() {
       if (!this.el.comparePopover) return;
-      this.el.indicatorsPopover?.classList.add('hidden');
-      this.el.btnIndicatorsMenu?.classList.remove('open');
-      this.el.drawingToolsPopover?.classList.add('hidden');
-      this.el.btnDrawMenu?.classList.remove('open');
+      this._closeAllChartPopovers('compare');
       const willOpen = this.el.comparePopover.classList.contains('hidden');
       this.el.comparePopover.classList.toggle('hidden', !willOpen);
       this.el.btnCompareMenu?.classList.toggle('open', willOpen);
@@ -2453,21 +2585,15 @@
       this._persistPrefs();
       this._syncControlUI();
 
-      // Dismiss any floating popovers / style bar when switching views
-      this.el.alertPopover?.classList.add('hidden');
-      this.el.indicatorsPopover?.classList.add('hidden');
-      this.el.btnIndicatorsMenu?.classList.remove('open');
-      this.el.drawingToolsPopover?.classList.add('hidden');
-      this.el.btnDrawMenu?.classList.remove('open');
-      this.el.comparePopover?.classList.add('hidden');
-      this.el.btnCompareMenu?.classList.remove('open');
+      // Dismiss any floating popovers / style bar when switching views & invalidate in-flight chart loads
+      this._loadSeq++;
+      this._compareSeq++;
+      this._closeAllChartPopovers();
       this.el.drawingStyleBar?.classList.add('hidden');
 
       if (prevMode === 'grid') this._teardownGrid();
-      if (prevMode === 'single' || prevMode === 'insights') {
-        for (const key of this.mainSubs) this.ws.unsubscribe(key);
-        this.mainSubs = [];
-      }
+      for (const key of this.mainSubs) this.ws.unsubscribe(key);
+      this.mainSubs = [];
 
       if (mode === 'grid') {
         this._buildGridDOM();
@@ -2523,13 +2649,18 @@
     }
 
     async _syncFundamentalContextForChart(symbol) {
+      const ind = this.prefs.indicators || {};
+      if (!ind.pe && !ind.ps && !ind.pb) return;
+      const seq = ++this._fundamentalSeq;
       try {
         this.mainChart?.setFundamentalLoading(true);
         const ins = await fetchStockInsights(symbol);
-        if (this.prefs.activeSymbol !== symbol) return;
+        if (seq !== this._fundamentalSeq || this.prefs.activeSymbol !== symbol) return;
         this.mainChart?.setFundamentalContext(this._buildFundamentalContextPayload(symbol, ins));
       } catch (_) {
-        if (this.prefs.activeSymbol === symbol) this.mainChart?.setFundamentalLoading(false);
+        if (seq === this._fundamentalSeq && this.prefs.activeSymbol === symbol) {
+          this.mainChart?.setFundamentalLoading(false);
+        }
       }
     }
 
@@ -2856,9 +2987,9 @@
       this.el.insValuationGrid.innerHTML = tiles
         .map((t) => `
           <div class="val-tile ${t.live ? 'live-highlight' : ''}">
-            <span class="val-label">${t.label}</span>
-            <span class="val-num ${t.cls || ''}">${t.num}</span>
-            <span class="val-sub">${t.sub}</span>
+            <span class="val-label">${escHtml(t.label)}</span>
+            <span class="val-num ${escHtml(t.cls || '')}">${escHtml(t.num)}</span>
+            <span class="val-sub">${escHtml(t.sub)}</span>
           </div>
         `)
         .join('');
@@ -3077,9 +3208,9 @@
         this.el.insHlMicroGrid.innerHTML = microTiles
           .map((t) => `
             <div class="val-tile">
-              <span class="val-label">${t.label}</span>
-              <span class="val-num ${t.cls || ''}">${t.num}</span>
-              <span class="val-sub">${t.sub}</span>
+              <span class="val-label">${escHtml(t.label)}</span>
+              <span class="val-num ${escHtml(t.cls || '')}">${escHtml(t.num)}</span>
+              <span class="val-sub">${escHtml(t.sub)}</span>
             </div>
           `)
           .join('');
@@ -3252,7 +3383,7 @@
             <div class="er-card-top">
               <div>
                 <div class="er-period-title">${esc(ins.companyName)} · Reporting Overview</div>
-                <div class="er-period-sub">${esc(ins.exchange)} · ${esc(countryLabel)} (${defaultCadence} standard)</div>
+                <div class="er-period-sub">${esc(ins.exchange)} · ${esc(countryLabel)} (${esc(defaultCadence)} standard)</div>
               </div>
               <span class="er-beat-badge neutral">${esc(ins.assetKind.toUpperCase())}</span>
             </div>
@@ -3263,7 +3394,7 @@
             </div>
             <p class="ins-desc" style="margin-top:4px">${
               ins.assetKind === 'intl_stock'
-                ? `${esc(ins.companyName)} files primary ${defaultCadence} financial reports on its home exchange (${esc(ins.exchange)}) rather than US SEC EDGAR.`
+                ? `${esc(ins.companyName)} files primary ${esc(defaultCadence)} financial reports on its home exchange (${esc(ins.exchange)}) rather than US SEC EDGAR.`
                 : `${esc(ins.companyName)} does not publish corporate quarterly EPS filings. Live price, range, volatility, and market analytics are tracked above.`
             }</p>
           </article>
@@ -3605,10 +3736,17 @@
       if (this.el.insEpsTitle) this.el.insEpsTitle.textContent = 'Quarterly EPS Actuals & Forward Estimates';
       if (this.el.insEpsSub) this.el.insEpsSub.textContent = sLbl ? `Actual vs Consensus ($) · ${sLbl} Adj` : 'Actual vs Consensus ($)';
 
+      const toNum = (v) => {
+        if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      };
       const vals = [];
       for (const q of items) {
-        if (Number.isFinite(Number(q.earnings)) && q.type === 'PreviousQuarter') vals.push(Number(q.earnings) / sf);
-        if (Number.isFinite(Number(q.consensus))) vals.push(Number(q.consensus) / sf);
+        const eVal = q.type === 'PreviousQuarter' ? toNum(q.earnings) : null;
+        const cVal = toNum(q.consensus);
+        if (eVal !== null) vals.push(eVal / sf);
+        if (cVal !== null) vals.push(cVal / sf);
       }
       let minV = Math.min(0, ...vals);
       let maxV = Math.max(0.1, ...vals);
@@ -3671,8 +3809,10 @@
       items.forEach((q, idx) => {
         const cx = padL + slotW * (idx + 0.5);
         const isPast = q.type === 'PreviousQuarter';
-        const actual = isPast && Number.isFinite(Number(q.earnings)) ? Number(q.earnings) / sf : null;
-        const est = Number.isFinite(Number(q.consensus)) ? Number(q.consensus) / sf : null;
+        const rawActual = isPast ? toNum(q.earnings) : null;
+        const rawEst = toNum(q.consensus);
+        const actual = rawActual !== null ? rawActual / sf : null;
+        const est = rawEst !== null ? rawEst / sf : null;
 
         if (isPast && actual !== null && est !== null) {
           // Draw consensus bar left, actual bar right
@@ -3728,7 +3868,9 @@
 
     _teardownGrid() {
       for (const pane of this.gridControllers) {
+        pane.destroyed = true;
         for (const key of pane.subs) this.ws.unsubscribe(key);
+        pane.subs = [];
         pane.chart?.destroy();
       }
       this.gridControllers = [];
@@ -3768,12 +3910,17 @@
           compact: true,
           onRequestMoreHistory: async (oldestTs) => {
             const ctrl = this.gridControllers[idx];
-            if (!ctrl) return;
+            if (!ctrl || ctrl.destroyed) return;
+            const reqSym = ctrl.symbol;
+            const reqTf = ctrl.interval;
             try {
-              const older = await fetchCandles(ctrl.symbol, ctrl.interval, oldestTs - 1, 200, false);
+              const older = await fetchCandles(reqSym, reqTf, oldestTs - 1, 200, false);
+              if (ctrl.destroyed || ctrl.symbol !== reqSym || ctrl.interval !== reqTf) return;
               ctrl.chart.prependCandles(older);
             } catch (_) {
-              ctrl.chart.prependCandles([]);
+              if (!ctrl.destroyed && ctrl.symbol === reqSym && ctrl.interval === reqTf) {
+                ctrl.chart.prependCandles([]);
+              }
             }
           },
         });
@@ -3845,7 +3992,7 @@
 
       try {
         const candles = await fetchCandles(symbol, interval, Date.now(), 220);
-        if (ctrl.symbol !== symbol || ctrl.interval !== interval) return;
+        if (ctrl.destroyed || ctrl.symbol !== symbol || ctrl.interval !== interval) return;
         ctrl.chart.setCandles(candles, { resetView: true });
       } catch (_) {}
     }
@@ -4069,11 +4216,11 @@
         return;
       }
       // Patch rightmost live point smoothly on every WebSocket price tick
-      if (this.pfPerfData && stats.totalValue > 0) {
+      if (!this._pfPerfLoading && this.pfPerfData && Array.isArray(this.pfPerfData.portfolioVal) && this.pfPerfData.portfolioVal.length > 0 && stats.totalValue > 0) {
         const d = this.pfPerfData;
         const last = d.portfolioVal.length - 1;
         d.portfolioVal[last] = stats.totalValue;
-        const base = d.portfolioVal[0] > 0 ? d.portfolioVal[0] : 1;
+        const base = d.portfolioVal[0] > 0 ? d.portfolioVal[0] : (d.stats?.startVal > 0 ? d.stats.startVal : 1);
         const pct = ((stats.totalValue - base) / base) * 100;
         d.portfolioPct[last] = pct;
         d.stats.endVal = stats.totalValue;
@@ -4093,6 +4240,7 @@
       if (this.prefs.holdings.length === 0) {
         this.pfPerfData = null;
         this.pfPerfSignature = null;
+        this._pfPerfLoading = false;
         this._drawPortfolioPerfChart();
         return;
       }
@@ -4102,6 +4250,7 @@
         return;
       }
       const seq = ++this._pfPerfSeq;
+      this._pfPerfLoading = true;
       this.pfPerfSignature = sig;
       this.pfPerfHoverIdx = null;
       if (this.el.pfPerfSub) {
@@ -4112,13 +4261,19 @@
       try {
         const data = await fetchPortfolioBenchmarkSeries(this.prefs.holdings, this.markets, this.pfPerfRange);
         if (seq !== this._pfPerfSeq) return;
+        this._pfPerfLoading = false;
         this.pfPerfData = data;
+        if (!data) {
+          this.pfPerfSignature = null;
+        }
         if (this.el.pfPerfSub) {
           this.el.pfPerfSub.textContent = `Current holdings weighted ${this.pfPerfRange} performance vs. S&P 500 (SPY), Nasdaq-100 (QQQ), Mag 7 (7 Perps) & MSCI World (URTH)`;
         }
         this._drawPortfolioPerfChart(false);
       } catch (err) {
         if (seq !== this._pfPerfSeq) return;
+        this._pfPerfLoading = false;
+        this.pfPerfSignature = null;
         if (this.el.pfPerfSub) {
           const retryHint = document.body.classList.contains('platform-ios') ? 'Tap Refresh to retry.' : 'Press ⌘R to retry.';
           this.el.pfPerfSub.textContent = `Unable to load benchmark history. ${retryHint}`;
@@ -4380,20 +4535,32 @@
       const drawOrder = [...activeSeries.slice(1), activeSeries[0]];
       for (const ser of drawOrder) {
         ctx.beginPath();
+        let started = false;
+        let firstX = xOf(0);
+        let lastX = xOf(n - 1);
         for (let i = 0; i < n; i++) {
+          const v = ser.data[i];
+          if (!Number.isFinite(v)) continue;
           const x = xOf(i);
-          const y = yOf(ser.data[i]);
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          const y = yOf(v);
+          if (!started) {
+            ctx.moveTo(x, y);
+            firstX = x;
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+          lastX = x;
         }
+        if (!started) continue;
         ctx.strokeStyle = ser.color;
         ctx.lineWidth = ser.width;
         ctx.lineJoin = 'round';
         ctx.stroke();
 
         if (ser.fill) {
-          ctx.lineTo(xOf(n - 1), padT + plotH);
-          ctx.lineTo(xOf(0), padT + plotH);
+          ctx.lineTo(lastX, padT + plotH);
+          ctx.lineTo(firstX, padT + plotH);
           ctx.closePath();
           const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
           grad.addColorStop(0, 'rgba(80, 227, 194, 0.22)');
@@ -4436,9 +4603,10 @@
         ctx.stroke();
         ctx.setLineDash([]);
 
-        const hudParts = [hIdx === n - 1 ? 'LIVE' : d.dates[hIdx]];
+        const hudParts = [escHtml(hIdx === n - 1 ? 'LIVE' : d.dates[hIdx])];
         for (const ser of activeSeries) {
           const v = ser.data[hIdx];
+          if (!Number.isFinite(v)) continue;
           const py = yOf(v);
           ctx.fillStyle = '#090d14';
           ctx.strokeStyle = ser.color;
@@ -4448,16 +4616,16 @@
           ctx.fill();
           ctx.stroke();
           const vStr = isUsd ? formatUsd(v) : fmtSignPct(v);
-          hudParts.push(`<span style="color:${ser.color}">${ser.label}: <strong>${vStr}</strong></span>`);
+          hudParts.push(`<span style="color:${ser.color}">${escHtml(ser.label)}: <strong>${escHtml(vStr)}</strong></span>`);
         }
         if (this.el.pfPerfHoverHud) {
           this.el.pfPerfHoverHud.innerHTML = hudParts.join(' &nbsp;·&nbsp; ');
         }
       } else if (this.el.pfPerfHoverHud) {
         const alphaStr = Number.isFinite(s.alphaVsSpy)
-          ? `Alpha vs S&P 500: <strong style="color:${s.alphaVsSpy >= 0 ? 'var(--bull)' : 'var(--bear)'}">${fmtSignPct(s.alphaVsSpy)}</strong>`
+          ? `Alpha vs S&P 500: <strong style="color:${s.alphaVsSpy >= 0 ? 'var(--bull)' : 'var(--bear)'}">${escHtml(fmtSignPct(s.alphaVsSpy))}</strong>`
           : '';
-        this.el.pfPerfHoverHud.innerHTML = `${d.dates[0]} → LIVE ${alphaStr ? `&nbsp;·&nbsp; ${alphaStr}` : ''}`;
+        this.el.pfPerfHoverHud.innerHTML = `${escHtml(d.dates[0])} → LIVE ${alphaStr ? `&nbsp;·&nbsp; ${alphaStr}` : ''}`;
       }
 
       ctx.restore();
@@ -4587,7 +4755,7 @@
           const up = it.posTotalPnl >= 0;
           return `
             <div class="pnl-bar-row">
-              <strong>${it.ticker}</strong>
+              <strong>${escHtml(it.ticker)}</strong>
               <div class="pnl-bar-track">
                 <div class="pnl-bar-fill ${up ? 'up' : 'down'}" style="width:${pctW.toFixed(1)}%"></div>
               </div>
@@ -4603,6 +4771,7 @@
     setHoldingFormOpen(open, focusInput = false) {
       if (!this.el.pfFormCard) return;
       const shouldOpen = open || this.prefs.holdings.length === 0;
+      const wasOpen = !this.el.pfFormCard.classList.contains('hidden');
       this.el.pfFormCard.classList.toggle('hidden', !shouldOpen);
       if (this.el.btnToggleAddHolding) {
         this.el.btnToggleAddHolding.textContent = shouldOpen ? 'Hide Form' : '+ Add Holding';
@@ -4610,16 +4779,19 @@
       if (shouldOpen && focusInput) {
         this.el.holdingSymbolInput?.focus();
       }
-      requestAnimationFrame(() => {
-        if (this.prefs.layout === 'portfolio') {
-          this._drawPortfolioPerfChart();
-          this._renderPortfolioDonut(this._computePortfolioStats());
-        }
-      });
+      if (wasOpen !== shouldOpen) {
+        requestAnimationFrame(() => {
+          if (this.prefs.layout === 'portfolio') {
+            this._drawPortfolioPerfChart();
+            this._renderPortfolioDonut(this._computePortfolioStats());
+          }
+        });
+      }
     }
 
-    _renderHoldingsTable(stats) {
+    _renderHoldingsTable(stats, fullRebuild = false) {
       if (stats.items.length === 0) {
+        this._holdingsRowCache.clear();
         this.setHoldingFormOpen(true);
         if (this.el.pfHoldingsHint) {
           this.el.pfHoldingsHint.textContent = 'Add your first holding above';
@@ -4641,12 +4813,44 @@
       }
 
       const sorted = stats.items.slice().sort((a, b) => b.marketValue - a.marketValue);
+
+      // Fast in-place DOM patching on WebSocket ticks (never tears down buttons mid-click!)
+      const existingRows = this.el.holdingsTableBody.querySelectorAll('tr[data-id]');
+      const canPatchInPlace =
+        !fullRebuild &&
+        existingRows.length === sorted.length &&
+        sorted.every((it, idx) => existingRows[idx].dataset.id === it.id && this._holdingsRowCache.has(it.id));
+
+      if (canPatchInPlace) {
+        for (const it of sorted) {
+          const refs = this._holdingsRowCache.get(it.id);
+          if (!refs) continue;
+          const cls24 = it.pos24hPnl >= 0 ? 'pct-up' : 'pct-down';
+          const clsTot = it.posTotalPnl >= 0 ? 'pct-up' : 'pct-down';
+          const s24 = it.pos24hPct >= 0 ? '+' : '';
+          const sTot = it.posTotalPct >= 0 ? '+' : '';
+          refs.livePxEl.textContent = `$${formatPrice(it.livePrice)}`;
+          refs.mktValEl.textContent = formatUsd(it.marketValue);
+          refs.weightFillEl.style.width = `${Math.min(100, it.weight).toFixed(1)}%`;
+          refs.weightPctEl.textContent = `${it.weight.toFixed(1)}%`;
+          refs.td24El.className = `num ${cls24}`;
+          refs.dayUsdEl.textContent = formatUsd(it.pos24hPnl, true);
+          refs.dayPctEl.textContent = `${s24}${it.pos24hPct.toFixed(2)}%`;
+          refs.tdTotEl.className = `num ${clsTot}`;
+          refs.totUsdEl.textContent = formatUsd(it.posTotalPnl, true);
+          refs.totPctEl.textContent = `${sTot}${it.posTotalPct.toFixed(2)}%`;
+        }
+        return;
+      }
+
+      this._holdingsRowCache.clear();
       this.el.holdingsTableBody.innerHTML = sorted
         .map((it) => {
           const cls24 = it.pos24hPnl >= 0 ? 'pct-up' : 'pct-down';
           const clsTot = it.posTotalPnl >= 0 ? 'pct-up' : 'pct-down';
           const s24 = it.pos24hPct >= 0 ? '+' : '';
           const sTot = it.posTotalPct >= 0 ? '+' : '';
+          const sideSafe = it.side === 'short' ? 'short' : 'long';
           return `
             <tr data-symbol="${escHtml(it.symbol)}" data-id="${escHtml(it.id)}">
               <td class="holding-asset-cell">
@@ -4656,81 +4860,47 @@
                 </div>
                 <div class="holding-note" title="${escHtml(it.note || it.companyName || '')}">${escHtml(it.note || it.companyName || '')}</div>
               </td>
-              <td><span class="side-pill ${it.side}">${it.side}</span></td>
+              <td><span class="side-pill ${sideSafe}">${sideSafe}</span></td>
               <td class="num">${it.qty.toLocaleString('en-US', { maximumFractionDigits: 4 })}</td>
               <td class="num">$${formatPrice(it.avgPrice)}</td>
-              <td class="num" style="font-weight:700">$${formatPrice(it.livePrice)}</td>
-              <td class="num" style="font-weight:700">${formatUsd(it.marketValue)}</td>
+              <td class="num js-h-livepx" style="font-weight:700">$${formatPrice(it.livePrice)}</td>
+              <td class="num js-h-mktval" style="font-weight:700">${formatUsd(it.marketValue)}</td>
               <td class="num">
                 <span class="weight-cell">
                   <span class="weight-mini-bar"><span class="weight-mini-fill" style="width:${Math.min(100, it.weight).toFixed(1)}%"></span></span>
-                  ${it.weight.toFixed(1)}%
+                  <span class="js-h-wt">${it.weight.toFixed(1)}%</span>
                 </span>
               </td>
-              <td class="num ${cls24}">
-                <div>${formatUsd(it.pos24hPnl, true)}</div>
-                <div style="font-size:10.5px">${s24}${it.pos24hPct.toFixed(2)}%</div>
+              <td class="num js-h-td24 ${cls24}">
+                <div class="js-h-24u">${formatUsd(it.pos24hPnl, true)}</div>
+                <div class="js-h-24p" style="font-size:10.5px">${s24}${it.pos24hPct.toFixed(2)}%</div>
               </td>
-              <td class="num ${clsTot}">
-                <div>${formatUsd(it.posTotalPnl, true)}</div>
-                <div style="font-size:10.5px">${sTot}${it.posTotalPct.toFixed(2)}%</div>
+              <td class="num js-h-tdtot ${clsTot}">
+                <div class="js-h-totu">${formatUsd(it.posTotalPnl, true)}</div>
+                <div class="js-h-totp" style="font-size:10.5px">${sTot}${it.posTotalPct.toFixed(2)}%</div>
               </td>
               <td class="num" style="white-space:nowrap">
-                <button class="tbl-action-btn info" data-info="${it.symbol}" title="Open Live Stock Insights">Info</button>
-                <button class="tbl-action-btn edit" data-edit="${it.id}">Edit</button>
-                <button class="tbl-action-btn del" data-del="${it.id}">Del</button>
+                <button class="tbl-action-btn info" data-info="${escHtml(it.symbol)}" title="Open Live Stock Insights">Info</button>
+                <button class="tbl-action-btn edit" data-edit="${escHtml(it.id)}">Edit</button>
+                <button class="tbl-action-btn del" data-del="${escHtml(it.id)}">Del</button>
               </td>
             </tr>
           `;
         })
         .join('');
 
-      this.el.holdingsTableBody.querySelectorAll('tr[data-symbol]').forEach((tr) => {
-        tr.addEventListener('click', (e) => {
-          if (e.target.closest('button')) return;
-          const sym = tr.dataset.symbol;
-          this.prefs.activeSymbol = sym;
-          this.setLayout('single');
-        });
-      });
-
-      this.el.holdingsTableBody.querySelectorAll('button[data-info]').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.prefs.activeSymbol = btn.dataset.info;
-          this.setLayout('insights');
-        });
-      });
-
-      this.el.holdingsTableBody.querySelectorAll('button[data-edit]').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const h = this.prefs.holdings.find((x) => x.id === btn.dataset.edit);
-          if (!h) return;
-          this.el.holdingEditId.value = h.id;
-          const hm = this.markets.get(h.symbol);
-          this.el.holdingSymbolInput.value = hm?.isSpot ? hm.ticker : h.symbol;
-          this.el.holdingSide.value = h.side;
-          this.el.holdingQty.value = h.qty;
-          this.el.holdingAvgPrice.value = h.avgPrice;
-          this.el.holdingNote.value = h.note || '';
-          this.el.pfFormTitle.textContent = `Edit ${this._shortTicker(h.symbol)} Holding`;
-          this.el.btnSubmitHolding.textContent = 'Save Changes';
-          this.el.btnCancelEdit.classList.remove('hidden');
-          this.setHoldingFormOpen(true);
-          this.el.holdingQty.focus();
-        });
-      });
-
-      this.el.holdingsTableBody.querySelectorAll('button[data-del]').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const id = btn.dataset.del;
-          this.prefs.holdings = this.prefs.holdings.filter((x) => x.id !== id);
-          if (this.el.holdingEditId.value === id) this._resetHoldingForm();
-          this._persistPrefs();
-          this.renderPortfolio(true);
-          this.showToast('Holding removed');
+      this.el.holdingsTableBody.querySelectorAll('tr[data-id]').forEach((tr) => {
+        this._holdingsRowCache.set(tr.dataset.id, {
+          livePxEl: tr.querySelector('.js-h-livepx'),
+          mktValEl: tr.querySelector('.js-h-mktval'),
+          weightFillEl: tr.querySelector('.weight-mini-fill'),
+          weightPctEl: tr.querySelector('.js-h-wt'),
+          td24El: tr.querySelector('.js-h-td24'),
+          dayUsdEl: tr.querySelector('.js-h-24u'),
+          dayPctEl: tr.querySelector('.js-h-24p'),
+          tdTotEl: tr.querySelector('.js-h-tdtot'),
+          totUsdEl: tr.querySelector('.js-h-totu'),
+          totPctEl: tr.querySelector('.js-h-totp'),
         });
       });
     }
@@ -4807,13 +4977,13 @@
 
         row.innerHTML = `
           <div class="row-left">
-            <button class="star-btn ${starred ? 'starred' : ''}" title="${starred ? 'Remove from Watchlist' : 'Add to Watchlist'}">${starred ? '★' : '☆'}</button>
+            <button class="star-btn ${starred ? 'starred' : ''}" title="${starred ? 'Remove from Watchlist' : 'Add to Watchlist'}" aria-label="${starred ? 'Remove from Watchlist' : 'Add to Watchlist'}">${starred ? '★' : '☆'}</button>
             <div class="row-info">
               <div class="row-title">
-                <span class="row-ticker">${m.ticker}</span>
-                <span class="dex-badge ${this._dexBadgeClass(m.dex)}">${m.dex}</span>
+                <span class="row-ticker">${escHtml(m.ticker)}</span>
+                <span class="dex-badge ${this._dexBadgeClass(m.dex)}">${escHtml(m.dex)}</span>
               </div>
-              <div class="row-sub">${subText}</div>
+              <div class="row-sub">${escHtml(subText)}</div>
             </div>
           </div>
           <div class="row-right">
@@ -5078,14 +5248,15 @@
           (a) => `
         <div class="alert-item">
           <span>${a.direction === 'above' ? '▲ Above' : '▼ Below'} $${formatPrice(a.price)}</span>
-          <button class="alert-del" data-id="${a.id}" title="Delete alert">×</button>
+          <button class="alert-del" data-id="${escHtml(a.id)}" title="Delete alert" aria-label="Delete alert">×</button>
         </div>
       `
         )
         .join('');
 
       this.el.alertList.querySelectorAll('.alert-del').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
           this.prefs.alerts = this.prefs.alerts.filter((a) => a.id !== btn.dataset.id);
           this._persistPrefs();
           this.renderAlertPopoverList();

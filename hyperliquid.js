@@ -314,6 +314,29 @@ function releaseHlSlot() {
   else hlInFlightCount = Math.max(0, hlInFlightCount - 1);
 }
 
+function toFiniteNum(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function cacheSet(map, key, val, max = 200) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  if (map.size > max) {
+    const firstKey = map.keys().next().value;
+    if (firstKey !== undefined) map.delete(firstKey);
+  }
+}
+
+function localApiHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (isLocalServerHost() && typeof window !== 'undefined' && window.__HS_API_TOKEN) {
+    headers['X-HS-Token'] = window.__HS_API_TOKEN;
+  }
+  return headers;
+}
+
 async function hlInfoRaw(body) {
   if (hasNativeBridge()) {
     const res = await window.webkit.messageHandlers.hlInfo.postMessage(body);
@@ -322,16 +345,24 @@ async function hlInfoRaw(body) {
     }
     return JSON.parse(res.raw);
   }
-  const url = isLocalServerHost() ? '/api/hl-info' : INFO_URL;
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body,
-  });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
+  const local = isLocalServerHost();
+  const url = local ? '/api/hl-info' : INFO_URL;
+  const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ac ? setTimeout(() => ac.abort(), 15000) : null;
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: local ? localApiHeaders({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
+      body,
+      signal: ac ? ac.signal : undefined,
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return await resp.json();
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return resp.json();
 }
 
 async function hlInfo(payload) {
@@ -357,7 +388,11 @@ async function hlInfo(payload) {
       lastErr = err;
       const msg = String(err?.message || '');
       const isRateLimit = msg.includes('429');
-      const isRetryable = isRateLimit || msg.includes('502') || msg.includes('503') || msg.includes('504') || msg.includes('fetch failed') || msg.includes('Network');
+      const isRetryable =
+        isRateLimit ||
+        err?.name === 'AbortError' ||
+        err instanceof TypeError ||
+        /502|503|504|failed to fetch|load failed|fetch failed|network|timeout/i.test(msg);
       if (!isRetryable || attempt === maxAttempts - 1) {
         throw err;
       }
@@ -384,7 +419,7 @@ async function loadNativePrefs() {
     } catch (_) {}
   } else if (isLocalServerHost()) {
     try {
-      const resp = await fetch('/api/prefs');
+      const resp = await fetch('/api/prefs', { headers: localApiHeaders() });
       if (resp.ok) {
         const text = await resp.text();
         if (text && text.trim()) return JSON.parse(text);
@@ -411,12 +446,14 @@ async function saveNativePrefs(obj) {
     try {
       await fetch('/api/prefs', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: localApiHeaders({ 'Content-Type': 'application/json' }),
         body: raw,
       });
     } catch (_) {}
   }
 }
+
+let _alertAudioCtx = null;
 
 function playAlertSound() {
   if (window.webkit?.messageHandlers?.hlAlert) {
@@ -424,7 +461,15 @@ function playAlertSound() {
     return;
   }
   try {
-    const ctx = new AudioContext();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!_alertAudioCtx || _alertAudioCtx.state === 'closed') {
+      _alertAudioCtx = new AudioCtx();
+    }
+    const ctx = _alertAudioCtx;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.frequency.value = 880;
@@ -450,7 +495,9 @@ class HyperliquidWSClient {
     this.refCounts = new Map(); // canonicalKey -> { count, subStr }
     this.browserWs = null;
     this.browserPing = null;
+    this.browserPongTimeout = null;
     this.browserReconnect = null;
+    this._reconnectAttempt = 0;
     this.state = 'connecting';
     this.latencyMs = null;
 
@@ -539,36 +586,58 @@ class HyperliquidWSClient {
 
   _connectBrowserWs(force = false) {
     if (force && this.browserWs) {
-      try { this.browserWs.close(); } catch (_) {}
+      const oldWs = this.browserWs;
       this.browserWs = null;
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
+      try { oldWs.close(); } catch (_) {}
     }
     if (this.browserWs && (this.browserWs.readyState === WebSocket.OPEN || this.browserWs.readyState === WebSocket.CONNECTING)) {
       return;
     }
     clearTimeout(this.browserReconnect);
     clearInterval(this.browserPing);
+    clearTimeout(this.browserPongTimeout);
     window.__hlWsStatus('connecting', this.latencyMs);
 
     const ws = new WebSocket(WS_URL);
     this.browserWs = ws;
     let lastPing = 0;
 
+    const sendPingWithWatchdog = () => {
+      if (this.browserWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+      lastPing = Date.now();
+      try {
+        ws.send('{"method":"ping"}');
+      } catch (_) {
+        try { ws.close(); } catch (_e) {}
+        return;
+      }
+      clearTimeout(this.browserPongTimeout);
+      this.browserPongTimeout = setTimeout(() => {
+        if (this.browserWs !== ws) return;
+        try { ws.close(); } catch (_) {}
+      }, 10000);
+    };
+
     ws.onopen = () => {
+      if (this.browserWs !== ws) return;
+      this._reconnectAttempt = 0;
       window.__hlWsStatus('connected', this.latencyMs);
       for (const { subStr } of this.refCounts.values()) {
-        ws.send(`{"method":"subscribe","subscription":${subStr}}`);
+        try {
+          ws.send(`{"method":"subscribe","subscription":${subStr}}`);
+        } catch (_) {}
       }
-      lastPing = Date.now();
-      ws.send('{"method":"ping"}');
-      this.browserPing = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          lastPing = Date.now();
-          ws.send('{"method":"ping"}');
-        }
-      }, 25000);
+      sendPingWithWatchdog();
+      this.browserPing = setInterval(sendPingWithWatchdog, 25000);
     };
 
     ws.onmessage = (ev) => {
+      if (this.browserWs !== ws) return;
+      clearTimeout(this.browserPongTimeout);
       if (typeof ev.data === 'string' && ev.data.includes('"channel":"pong"')) {
         if (lastPing) {
           window.__hlWsStatus('connected', Math.max(1, Date.now() - lastPing));
@@ -579,12 +648,18 @@ class HyperliquidWSClient {
     };
 
     ws.onclose = () => {
+      if (this.browserWs !== ws) return;
+      this.browserWs = null;
       clearInterval(this.browserPing);
+      clearTimeout(this.browserPongTimeout);
       window.__hlWsStatus('reconnecting', this.latencyMs);
-      this.browserReconnect = setTimeout(() => this._connectBrowserWs(), 2000);
+      const delay = Math.min(30000, 1000 * Math.pow(2, this._reconnectAttempt)) + Math.floor(Math.random() * 500);
+      this._reconnectAttempt = Math.min(this._reconnectAttempt + 1, 6);
+      this.browserReconnect = setTimeout(() => this._connectBrowserWs(), delay);
     };
 
     ws.onerror = () => {
+      if (this.browserWs !== ws) return;
       try { ws.close(); } catch (_) {}
     };
   }
@@ -628,7 +703,7 @@ function normalizeIntraSeriesSplits(candles, category = 'stock') {
   if (category !== 'stock' || !Array.isArray(candles) || candles.length === 0) return candles;
   const out = candles.map((c) => ({ ...c }));
 
-  // 1. Clean any single bar that opened pre-split and closed post-split (removes giant split-day wick)
+  // 1. Clean any single bar that opened pre-split and closed post-split (forward or reverse)
   for (let i = 0; i < out.length; i++) {
     const c = out[i];
     const kBar = matchStepSplitFactor(c.o, c.c);
@@ -636,20 +711,29 @@ function normalizeIntraSeriesSplits(candles, category = 'stock') {
       c.o = c.o / kBar;
       c.h = Math.max(c.h / kBar, c.o, c.c);
       c.l = Math.min(c.l, c.o, c.c);
+    } else if (kBar > 0 && kBar < 1 && c.h > (c.o / kBar) * 0.75) {
+      c.o = c.o / kBar;
+      c.l = Math.min(c.l / kBar, c.o, c.c);
+      c.h = Math.max(c.h, c.o, c.c);
     }
   }
 
-  // 2. Scan backwards from latest bar and adjust all earlier bars across any corporate split discontinuity
+  // 2. Single O(N) reverse pass accumulating split factor across corporate split discontinuities
+  let cumFactor = 1;
   for (let i = out.length - 1; i >= 1; i--) {
-    const k = matchStepSplitFactor(out[i - 1].c, out[i].c);
+    const prevRawClose = out[i - 1].c;
+    const curAdjClose = out[i].c;
+    // Compare unadjusted close[i-1] against unadjusted close[i] (which was curAdjClose * cumFactor)
+    const k = matchStepSplitFactor(prevRawClose, curAdjClose * cumFactor);
     if (k !== 1) {
-      for (let j = 0; j < i; j++) {
-        out[j].o /= k;
-        out[j].h /= k;
-        out[j].l /= k;
-        out[j].c /= k;
-        out[j].v *= k;
-      }
+      cumFactor *= k;
+    }
+    if (cumFactor !== 1) {
+      out[i - 1].o /= cumFactor;
+      out[i - 1].h /= cumFactor;
+      out[i - 1].l /= cumFactor;
+      out[i - 1].c /= cumFactor;
+      out[i - 1].v *= cumFactor;
     }
   }
   return out;
@@ -701,7 +785,10 @@ async function fetchAllHip3Markets() {
       const oraclePx = parseFloat(ctx.oraclePx);
       const category = classifyAsset(ticker, dex.name);
       const rawPrevDayPx = parseFloat(ctx.prevDayPx);
-      const price = Number.isFinite(midPx) ? midPx : (Number.isFinite(markPx) ? markPx : oraclePx);
+      const price =
+        Number.isFinite(midPx) && midPx > 0
+          ? midPx
+          : (Number.isFinite(markPx) && markPx > 0 ? markPx : oraclePx);
       if (!Number.isFinite(price) || price <= 0) continue;
 
       const prevDayPx = normalizeSplitPrevDayPx(rawPrevDayPx, price, category);
@@ -765,7 +852,7 @@ async function fetchAllHip3Markets() {
     const midPx = ctx.midPx !== null && ctx.midPx !== undefined ? parseFloat(ctx.midPx) : NaN;
     const markPx = parseFloat(ctx.markPx);
     const prevDayPx = parseFloat(ctx.prevDayPx);
-    const price = Number.isFinite(midPx) ? midPx : markPx;
+    const price = Number.isFinite(midPx) && midPx > 0 ? midPx : markPx;
     if (!Number.isFinite(price) || price <= 0) continue;
     const dayNtlVlm = parseFloat(ctx.dayNtlVlm) || 0;
     const change24h = Number.isFinite(prevDayPx) && prevDayPx > 0 ? price - prevDayPx : 0;
@@ -804,7 +891,10 @@ async function fetchAllHip3Markets() {
     const midPx = ctx.midPx !== null && ctx.midPx !== undefined ? parseFloat(ctx.midPx) : NaN;
     const markPx = parseFloat(ctx.markPx);
     const prevDayPx = parseFloat(ctx.prevDayPx);
-    const price = Number.isFinite(oraclePx) && oraclePx > 0 ? oraclePx : (Number.isFinite(midPx) ? midPx : markPx);
+    const price =
+      Number.isFinite(oraclePx) && oraclePx > 0
+        ? oraclePx
+        : (Number.isFinite(midPx) && midPx > 0 ? midPx : markPx);
     if (!Number.isFinite(price) || price <= 0) continue;
     const dayNtlVlm = parseFloat(ctx.dayNtlVlm) || 0;
     const change24h = Number.isFinite(prevDayPx) && prevDayPx > 0 ? price - prevDayPx : 0;
@@ -935,7 +1025,11 @@ async function fetchCandles(coin, interval, endTimeMs = Date.now(), barCount = 3
   try {
     const result = await p;
     if (result.length > 0) {
-      candleLiveCache.set(cacheKey, { at: Date.now(), requestedBars: reqBars, candles: result });
+      const prevCached = candleLiveCache.get(cacheKey);
+      const keepPrev = prevCached && (Date.now() - prevCached.at < 45_000) && prevCached.requestedBars > reqBars && prevCached.candles.length > result.length;
+      if (!keepPrev) {
+        cacheSet(candleLiveCache, cacheKey, { at: Date.now(), requestedBars: reqBars, candles: result }, 200);
+      }
     }
     return result.slice(-Math.max(barCount + 5, 1)).map((c) => ({ ...c }));
   } finally {
@@ -1908,14 +2002,16 @@ function toEquityHistorySymbol(coin) {
 }
 
 const equityHistoryCache = new Map();
+const equityHistoryInFlight = new Map();
 
 function parseMoneyString(str) {
   if (str === null || str === undefined) return null;
   if (typeof str === 'number') return Number.isFinite(str) ? str : null;
   const s = String(str).trim();
   if (!s || s === '--' || s === 'N/A' || s === 'null') return null;
-  const neg = s.startsWith('(') && s.endsWith(')') || s.startsWith('-');
-  const cleaned = s.replace(/[$,%()\s,]/g, '').replace(/^-/, '');
+  const stripped = s.replace(/[$,%\s,]/g, '');
+  const neg = (stripped.startsWith('(') && stripped.endsWith(')')) || stripped.startsWith('-');
+  const cleaned = stripped.replace(/[()]/g, '').replace(/^[+-]/, '');
   const val = parseFloat(cleaned);
   if (!Number.isFinite(val)) return null;
   return neg ? -val : val;
@@ -1987,95 +2083,113 @@ async function fetchEquityHistory(coin, yfRange, yfInterval) {
   const cacheKey = `${sym}|${yfRange}|${yfInterval}`;
   const cached = equityHistoryCache.get(cacheKey);
   if (cached && Date.now() - cached.at < 5 * 60_000) {
-    return cached.candles;
+    return cached.candles.map((c) => ({ ...c }));
+  }
+  const inflight = equityHistoryInFlight.get(cacheKey);
+  if (inflight) {
+    const list = await inflight;
+    return list.map((c) => ({ ...c }));
   }
 
-  let json = null;
-  let source = 'yahoo';
-  try {
-    const webApiBase = getWebApiBase();
-    if (window.webkit?.messageHandlers?.hlEquityHistory) {
-      const res = await window.webkit.messageHandlers.hlEquityHistory.postMessage({
-        symbol: sym,
-        range: yfRange,
-        interval: yfInterval,
-      });
-      if (res?.ok && res.raw) {
-        source = res.source || 'yahoo';
-        json = JSON.parse(res.raw);
-      }
-    } else if (webApiBase || isLocalServerHost()) {
-      const url = `${webApiBase}/api/equity-history?symbol=${encodeURIComponent(sym)}&range=${encodeURIComponent(yfRange)}&interval=${encodeURIComponent(yfInterval)}`;
-      const resp = await fetch(url);
-      if (resp.ok) {
-        const wrapper = await resp.json();
-        if (wrapper && wrapper.source && wrapper.data) {
-          source = wrapper.source;
-          json = wrapper.data;
-        } else {
-          json = wrapper;
+  const run = (async () => {
+    let json = null;
+    let source = 'yahoo';
+    try {
+      const webApiBase = getWebApiBase();
+      if (window.webkit?.messageHandlers?.hlEquityHistory) {
+        const res = await window.webkit.messageHandlers.hlEquityHistory.postMessage({
+          symbol: sym,
+          range: yfRange,
+          interval: yfInterval,
+        });
+        if (res?.ok && res.raw) {
+          source = res.source || 'yahoo';
+          json = JSON.parse(res.raw);
         }
+      } else if (webApiBase || isLocalServerHost()) {
+        const url = `${webApiBase}/api/equity-history?symbol=${encodeURIComponent(sym)}&range=${encodeURIComponent(yfRange)}&interval=${encodeURIComponent(yfInterval)}`;
+        const resp = await fetch(url, !webApiBase && isLocalServerHost() ? { headers: localApiHeaders() } : undefined);
+        if (resp.ok) {
+          const wrapper = await resp.json();
+          if (wrapper && wrapper.source && wrapper.data) {
+            source = wrapper.source;
+            json = wrapper.data;
+          } else {
+            json = wrapper;
+          }
+        }
+      } else {
+        // Static browser hosting (e.g. GitHub Pages) cannot call Yahoo/Nasdaq directly due to CORS
+        return [];
       }
-    } else {
-      // Static browser hosting (e.g. GitHub Pages) cannot call Yahoo/Nasdaq directly due to CORS
+    } catch (_) {
       return [];
     }
-  } catch (_) {
-    return [];
-  }
 
-  let out = [];
-  if (source === 'nasdaq' || json?.data?.tradesTable?.rows) {
-    out = parseNasdaqHistorical(json, yfInterval);
-  } else {
-    const result = json?.chart?.result?.[0];
-    if (!result || !Array.isArray(result.timestamp)) return [];
-    const tsList = result.timestamp;
-    const quote = result.indicators?.quote?.[0];
-    if (!quote) return [];
-    const opens = quote.open || [];
-    const highs = quote.high || [];
-    const lows = quote.low || [];
-    const closes = quote.close || [];
-    const vols = quote.volume || [];
+    let out = [];
+    if (source === 'nasdaq' || json?.data?.tradesTable?.rows) {
+      out = parseNasdaqHistorical(json, yfInterval);
+    } else {
+      const result = json?.chart?.result?.[0];
+      if (!result || !Array.isArray(result.timestamp)) return [];
+      const tsList = result.timestamp;
+      const quote = result.indicators?.quote?.[0];
+      if (!quote) return [];
+      const opens = quote.open || [];
+      const highs = quote.high || [];
+      const lows = quote.low || [];
+      const closes = quote.close || [];
+      const vols = quote.volume || [];
 
-    const intMs =
-      yfInterval === '1mo' ? 2_592_000_000 :
-      yfInterval === '1wk' ? 604_800_000 :
-      yfInterval === '1d' ? 86_400_000 : 3_600_000;
+      const intMs =
+        yfInterval === '1mo' ? 2_592_000_000 :
+        yfInterval === '1wk' ? 604_800_000 :
+        yfInterval === '1d' ? 86_400_000 : 3_600_000;
 
-    for (let i = 0; i < tsList.length; i++) {
-      const tSec = tsList[i];
-      const o = opens[i];
-      const h = highs[i];
-      const l = lows[i];
-      const c = closes[i];
-      if (tSec == null || o == null || h == null || l == null || c == null) continue;
-      if (!Number.isFinite(o) || !Number.isFinite(c) || c <= 0) continue;
-      const t = tSec * 1000;
-      out.push({
-        t,
-        T: t + intMs - 1,
-        o: Number(o),
-        h: Number(h),
-        l: Number(l),
-        c: Number(c),
-        v: Number(vols[i]) || 0,
-        isBackfill: true,
-      });
+      for (let i = 0; i < tsList.length; i++) {
+        const tSec = tsList[i];
+        const o = opens[i];
+        const h = highs[i];
+        const l = lows[i];
+        const c = closes[i];
+        if (tSec == null || o == null || h == null || l == null || c == null) continue;
+        if (!Number.isFinite(o) || !Number.isFinite(c) || c <= 0) continue;
+        const t = tSec * 1000;
+        out.push({
+          t,
+          T: t + intMs - 1,
+          o: Number(o),
+          h: Number(h),
+          l: Number(l),
+          c: Number(c),
+          v: Number(vols[i]) || 0,
+          isBackfill: true,
+        });
+      }
+      out.sort((a, b) => a.t - b.t);
     }
-    out.sort((a, b) => a.t - b.t);
-  }
 
-  if (out.length > 0) {
-    equityHistoryCache.set(cacheKey, { at: Date.now(), candles: out });
+    if (out.length > 0) {
+      cacheSet(equityHistoryCache, cacheKey, { at: Date.now(), candles: out }, 160);
+    }
+    return out;
+  })();
+
+  equityHistoryInFlight.set(cacheKey, run);
+  try {
+    const out = await run;
+    return out.map((c) => ({ ...c }));
+  } finally {
+    if (equityHistoryInFlight.get(cacheKey) === run) {
+      equityHistoryInFlight.delete(cacheKey);
+    }
   }
-  return out;
 }
 
 // MARK: Stock Insights & Live-Priced Fundamental Valuation Engine
 
 const insightsCache = new Map();
+const insightsInFlight = new Map();
 
 function findFinRow(table, keywords, multiplyThousands = true) {
   const rows = table?.rows;
@@ -2524,7 +2638,7 @@ function computeSecHistoricalTtmEps(secEps, opts = {}) {
     const epsConfirmed = nEps >= 1 && (sc.periods.size >= 2 || nEps >= 2);
     // Shares-only fallback (e.g. split occurred during a loss-making period where EPS couldn't confirm):
     // require >= 4 restated share periods, tight clean split ratio <= 25, and zero contradicting ~1.0x EPS pairs across the exact window
-    const contradictedByEps = epsStableWindows.some((w) => w.f1 < sc.lo && w.f2 > sc.hi);
+    const contradictedByEps = epsStableWindows.some((w) => w.f1 <= sc.lo && w.f2 >= sc.hi);
     const sharesOnlyConfirmed =
       !epsConfirmed &&
       !contradictedByEps &&
@@ -3074,7 +3188,22 @@ async function fetchStockInsights(coin) {
   if (cached && Date.now() - cached.at < 10 * 60_000) {
     return cached.data;
   }
+  const inflight = insightsInFlight.get(cacheKey);
+  if (inflight) {
+    return inflight;
+  }
+  const run = _fetchStockInsightsInner(coin, ticker, cacheKey);
+  insightsInFlight.set(cacheKey, run);
+  try {
+    return await run;
+  } finally {
+    if (insightsInFlight.get(cacheKey) === run) {
+      insightsInFlight.delete(cacheKey);
+    }
+  }
+}
 
+async function _fetchStockInsightsInner(coin, ticker, cacheKey) {
   const curated = getCuratedProfile(ticker);
   const isValPerp = isValuationPerpCoin(coin);
   const proxySymbol = INDEX_PROXY_ETF_MAP[ticker] || null;
@@ -3090,7 +3219,10 @@ async function fetchStockInsights(coin) {
         const res = await window.webkit.messageHandlers.hlStockInsights.postMessage({ symbol: querySymbol });
         if (res?.ok && res.raw) return JSON.parse(res.raw);
       } else if (webApiBase || isLocalServerHost()) {
-        const resp = await fetch(`${webApiBase}/api/stock-insights?symbol=${encodeURIComponent(querySymbol)}`);
+        const resp = await fetch(
+          `${webApiBase}/api/stock-insights?symbol=${encodeURIComponent(querySymbol)}`,
+          !webApiBase && isLocalServerHost() ? { headers: localApiHeaders() } : undefined
+        );
         if (resp.ok) return await resp.json();
       }
     } catch (_) {}
@@ -3185,7 +3317,8 @@ async function fetchStockInsights(coin) {
     findFinRow(incTbl, ['net income', 'net income applicable to common', 'net income applicable to common shareholders', 'net income (loss)']) ||
     findFinRow(cfTbl, ['net income']);
 
-  const cashArr = findFinRow(balTbl, ['cash and cash equivalents', 'cash and short term investments']);
+  const cashOnlyArr = findFinRow(balTbl, ['cash and cash equivalents']);
+  const cashAndStArr = findFinRow(balTbl, ['cash and short term investments']);
   const stInvArr = findFinRow(balTbl, ['short-term investments', 'short term investments']);
   const ltDebtArr = findFinRow(balTbl, ['long-term debt', 'long term debt']);
   const stDebtArr = findFinRow(balTbl, ['short-term debt', 'short term debt / current portion', 'current portion of long-term debt']);
@@ -3208,7 +3341,9 @@ async function fetchStockInsights(coin) {
   const latestGross = grossArr?.[0] ?? null;
   const latestOpInc = opIncArr?.[0] ?? null;
   const latestNetInc = netIncArr?.[0] ?? null;
-  const totalCash = (cashArr?.[0] || 0) + (stInvArr?.[0] || 0);
+  const totalCash = cashOnlyArr?.[0] != null
+    ? cashOnlyArr[0] + (stInvArr?.[0] || 0)
+    : (cashAndStArr?.[0] ?? stInvArr?.[0] ?? 0);
   const totalDebt = (ltDebtArr?.[0] || 0) + (stDebtArr?.[0] || 0);
   const latestEquity = equityArr?.[0] ?? null;
   const latestOpCf = opCfArr?.[0] ?? null;
@@ -3216,8 +3351,8 @@ async function fetchStockInsights(coin) {
   const freeCashFlow = latestOpCf !== null && latestCapex !== null ? latestOpCf - Math.abs(latestCapex) : null;
 
   // Compute TTM EPS & Forward 12M EPS from Nasdaq quarterly EPS endpoint (most accurate!)
-  const prevQs = epsList.filter((q) => q.type === 'PreviousQuarter' && Number.isFinite(Number(q.earnings)));
-  const nextQs = epsList.filter((q) => q.type === 'UpcomingQuarter' && Number.isFinite(Number(q.consensus)) && Number(q.consensus) !== 0);
+  const prevQs = epsList.filter((q) => q.type === 'PreviousQuarter' && toFiniteNum(q.earnings) !== null);
+  const nextQs = epsList.filter((q) => q.type === 'UpcomingQuarter' && toFiniteNum(q.consensus) !== null && toFiniteNum(q.consensus) !== 0);
 
   let ttmEps = null;
   if (prevQs.length >= 4) {
@@ -3272,8 +3407,8 @@ async function fetchStockInsights(coin) {
     else if (regionStr) countryName = regionStr;
     else countryName = 'United States';
   }
-  const countryLower = `${countryName} ${addrStr} ${regionStr}`.toLowerCase();
-  const isSemiAnnualCountry = SEMI_ANNUAL_COUNTRIES.some((c) => countryLower.includes(c));
+  const countryCheckStr = `${countryName || ''}`.toLowerCase().replace(/\bnew england\b/g, '');
+  const isSemiAnnualCountry = SEMI_ANNUAL_COUNTRIES.some((c) => new RegExp(`\\b${c.replace(/\s+/g, '\\s+')}\\b`, 'i').test(countryCheckStr));
 
   // Parse quarterly financials (?frequency=2) with recency guard (ignore stale >3yr ADR placeholders)
   const finQ = raw?.financialsQ || {};
@@ -3327,7 +3462,8 @@ async function fetchStockInsights(coin) {
     ? raw.surprise.earningsSurpriseTable.rows
     : [];
   let reportRows = rawSurprise.slice(0, 6).map((r) => {
-    const actual = Number.isFinite(Number(r.eps)) ? Number(r.eps) : parseMoneyString(r.eps);
+    const numEps = toFiniteNum(r.eps);
+    const actual = numEps !== null ? numEps : parseMoneyString(r.eps);
     const est = parseMoneyString(r.consensusForecast);
     const surp = parseMoneyString(r.percentageSurprise);
     return {
@@ -3343,9 +3479,9 @@ async function fetchStockInsights(coin) {
   // Fallback to PreviousQuarter entries from /eps if surprise table is empty
   if (reportRows.length === 0 && prevQs.length > 0) {
     reportRows = prevQs.slice(-4).reverse().map((q) => {
-      const actual = Number(q.earnings);
-      const est = Number.isFinite(Number(q.consensus)) ? Number(q.consensus) : null;
-      const surp = est && Math.abs(est) > 1e-6 ? ((actual - est) / Math.abs(est)) * 100 : null;
+      const actual = toFiniteNum(q.earnings);
+      const est = toFiniteNum(q.consensus);
+      const surp = actual !== null && est !== null && Math.abs(est) > 1e-6 ? ((actual - est) / Math.abs(est)) * 100 : null;
       return {
         periodLabel: q.period || '—',
         periodMs: parseFlexDateMs(q.period),
@@ -3465,9 +3601,11 @@ async function fetchStockInsights(coin) {
   // Build Last 2H (Semi-Annual) view:
   // If native semi-annual (medianGapDays > 135), map top 2 reports directly as H2 / H1.
   // If quarterly data exists, roll up pairs (Q0+Q1 = Recent Half, Q2+Q3 = Prior Half) cleanly!
-  const sumOpt = (a, b) => {
-    if (a == null && b == null) return null;
-    return (a || 0) + (b || 0);
+  const sumOpt = (a, b, hasSecond) => {
+    if (hasSecond) {
+      return a != null && b != null ? a + b : null;
+    }
+    return a != null ? a : null;
   };
   const semiAnnualReports = [];
   if (medianGapDays !== null && medianGapDays > 135 && quarterlyReports.length > 0) {
@@ -3486,14 +3624,15 @@ async function fetchStockInsights(coin) {
       if (p.list.length === 0) continue;
       const a = p.list[0];
       const b = p.list[1] || null;
-      const rev = sumOpt(a.revenue, b?.revenue);
-      const gross = sumOpt(a.grossProfit, b?.grossProfit);
-      const rd = sumOpt(a.rd, b?.rd);
-      const opInc = sumOpt(a.operatingIncome, b?.operatingIncome);
-      const netInc = sumOpt(a.netIncome, b?.netIncome);
-      const opCf = sumOpt(a.operatingCashFlow, b?.operatingCashFlow);
-      const epsAct = sumOpt(a.epsActual, b?.epsActual);
-      const epsEst = sumOpt(a.epsEstimate, b?.epsEstimate);
+      const hasSecond = Boolean(b);
+      const rev = sumOpt(a.revenue, b?.revenue, hasSecond);
+      const gross = sumOpt(a.grossProfit, b?.grossProfit, hasSecond);
+      const rd = sumOpt(a.rd, b?.rd, hasSecond);
+      const opInc = sumOpt(a.operatingIncome, b?.operatingIncome, hasSecond);
+      const netInc = sumOpt(a.netIncome, b?.netIncome, hasSecond);
+      const opCf = sumOpt(a.operatingCashFlow, b?.operatingCashFlow, hasSecond);
+      const epsAct = sumOpt(a.epsActual, b?.epsActual, hasSecond);
+      const epsEst = sumOpt(a.epsEstimate, b?.epsEstimate, hasSecond);
       const surp = epsAct != null && epsEst != null && Math.abs(epsEst) > 1e-6
         ? ((epsAct - epsEst) / Math.abs(epsEst)) * 100
         : a.surprisePct;
@@ -3673,7 +3812,7 @@ async function fetchStockInsights(coin) {
     revPsHistory,
     bvPsHistory,
     epsQuarters: epsList,
-    pegValue: Number.isFinite(Number(peg?.pegValue)) ? Number(peg.pegValue) : null,
+    pegValue: toFiniteNum(peg?.pegValue),
     annualDividend,
     exDividendDate: sumData.ExDividendDate?.value || null,
     dividendPayDate: sumData.DividendPaymentDate?.value || null,
@@ -3704,12 +3843,12 @@ async function fetchStockInsights(coin) {
     analyst: {
       rating: ratings?.meanRatingType || null,
       summary: ratings?.ratingsSummary || null,
-      buy: Number.isFinite(Number(target?.buy)) ? Number(target.buy) : null,
-      hold: Number.isFinite(Number(target?.hold)) ? Number(target.hold) : null,
-      sell: Number.isFinite(Number(target?.sell)) ? Number(target.sell) : null,
-      lowTarget: Number.isFinite(Number(target?.lowPriceTarget)) ? Number(target.lowPriceTarget) : null,
-      meanTarget: Number.isFinite(Number(target?.priceTarget)) ? Number(target.priceTarget) : (isIndexProxy ? null : parseMoneyString(sumData.OneYrTarget?.value)),
-      highTarget: Number.isFinite(Number(target?.highPriceTarget)) ? Number(target.highPriceTarget) : null,
+      buy: toFiniteNum(target?.buy),
+      hold: toFiniteNum(target?.hold),
+      sell: toFiniteNum(target?.sell),
+      lowTarget: toFiniteNum(target?.lowPriceTarget),
+      meanTarget: toFiniteNum(target?.priceTarget) ?? (isIndexProxy ? null : parseMoneyString(sumData.OneYrTarget?.value)),
+      highTarget: toFiniteNum(target?.highPriceTarget),
       brokers: Array.isArray(ratings?.brokerNames) ? ratings.brokerNames : [],
     },
     financials: {
@@ -3730,17 +3869,17 @@ async function fetchStockInsights(coin) {
       totalEquity: latestEquity,
       operatingCashFlow: latestOpCf,
       freeCashFlow,
-      grossMargin: grossMarginArr?.[0] ?? (latestGross && latestRev ? (latestGross / latestRev) * 100 : null),
-      operatingMargin: opMarginArr?.[0] ?? (latestOpInc && latestRev ? (latestOpInc / latestRev) * 100 : null),
-      profitMargin: profitMarginArr?.[0] ?? (latestNetInc && latestRev ? (latestNetInc / latestRev) * 100 : null),
-      roe: roeArr?.[0] ?? (latestNetInc && latestEquity && latestEquity > 0 ? (latestNetInc / latestEquity) * 100 : null),
+      grossMargin: grossMarginArr?.[0] ?? (latestGross != null && latestRev > 0 ? (latestGross / latestRev) * 100 : null),
+      operatingMargin: opMarginArr?.[0] ?? (latestOpInc != null && latestRev > 0 ? (latestOpInc / latestRev) * 100 : null),
+      profitMargin: profitMarginArr?.[0] ?? (latestNetInc != null && latestRev > 0 ? (latestNetInc / latestRev) * 100 : null),
+      roe: roeArr?.[0] ?? (latestNetInc != null && latestEquity > 0 ? (latestNetInc / latestEquity) * 100 : null),
       currentRatio: currentRatioArr?.[0] ? currentRatioArr[0] / 100 : null,
       quickRatio: quickRatioArr?.[0] ? quickRatioArr[0] / 100 : null,
     },
   };
 
   if (hlStats || refMarketCap || latestRev) {
-    insightsCache.set(cacheKey, { at: Date.now(), data: parsed });
+    cacheSet(insightsCache, cacheKey, { at: Date.now(), data: parsed }, 120);
   }
   return parsed;
 }
@@ -3751,26 +3890,30 @@ function detectSplitFactor(refPrice, livePrice) {
   }
   const ratio = refPrice / livePrice;
   const STD_SPLITS = [2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 50, 100];
-  if (ratio >= 1.7) {
-    let best = Math.round(ratio);
+  if (ratio >= 1.85) {
+    let best = 1;
     let bestErr = Infinity;
     for (const k of STD_SPLITS) {
       const err = Math.abs(ratio - k) / k;
       if (err < bestErr) { bestErr = err; best = k; }
     }
-    const factor = bestErr <= 0.22 ? best : Math.max(2, Math.round(ratio));
-    return { factor, label: `${factor}:1 Split` };
+    if (bestErr <= 0.12) {
+      return { factor: best, label: `${best}:1 Split` };
+    }
+    return { factor: 1, label: null };
   }
-  if (ratio <= 0.58) {
+  if (ratio <= 0.54) {
     const inv = livePrice / refPrice;
-    let best = Math.round(inv);
+    let best = 1;
     let bestErr = Infinity;
     for (const k of STD_SPLITS) {
       const err = Math.abs(inv - k) / k;
       if (err < bestErr) { bestErr = err; best = k; }
     }
-    const k = bestErr <= 0.22 ? best : Math.max(2, Math.round(inv));
-    return { factor: 1 / k, label: `1:${k} Rev Split` };
+    if (bestErr <= 0.12) {
+      return { factor: 1 / best, label: `1:${best} Rev Split` };
+    }
+    return { factor: 1, label: null };
   }
   return { factor: 1, label: null };
 }
@@ -3792,10 +3935,12 @@ function computeLiveValuation(ins, livePrice) {
   const adjTtmEps = Number.isFinite(ins.ttmEps) ? ins.ttmEps / sf : null;
   const adjForwardEps = Number.isFinite(ins.forwardEps) ? ins.forwardEps / sf : null;
 
-  const liveTrailingPE = !ins.isIndexProxy && adjTtmEps && adjTtmEps > 0
-    ? livePrice / adjTtmEps
-    : (!ins.isIndexProxy && liveMarketCap && ins.financials?.latestNetInc > 0 ? liveMarketCap / ins.financials.latestNetInc : null);
-  const liveForwardPE = !ins.isIndexProxy && adjForwardEps && adjForwardEps > 0 ? livePrice / adjForwardEps : null;
+  const liveTrailingPE = !ins.isIndexProxy
+    ? (adjTtmEps !== null
+        ? (adjTtmEps > 0 ? livePrice / adjTtmEps : null)
+        : (liveMarketCap && ins.financials?.latestNetInc > 0 ? liveMarketCap / ins.financials.latestNetInc : null))
+    : null;
+  const liveForwardPE = !ins.isIndexProxy && adjForwardEps !== null && adjForwardEps > 0 ? livePrice / adjForwardEps : null;
 
   // Scale reported PEG by split-adjusted live vs reference price ratio
   const livePEG = !ins.isIndexProxy && ins.pegValue && ins.refPrice && ins.refPrice > 0
@@ -3805,13 +3950,13 @@ function computeLiveValuation(ins, livePrice) {
   const adjTtmRevPs = Number.isFinite(ins.ttmRevPerShare) ? ins.ttmRevPerShare / sf : null;
   const adjBookPs = Number.isFinite(ins.bookPerShare) ? ins.bookPerShare / sf : null;
   const livePS = !ins.isIndexProxy
-    ? (adjTtmRevPs && adjTtmRevPs > 0
-        ? livePrice / adjTtmRevPs
+    ? (adjTtmRevPs !== null
+        ? (adjTtmRevPs > 0 ? livePrice / adjTtmRevPs : null)
         : (liveMarketCap && ins.financials?.latestRev > 0 ? liveMarketCap / ins.financials.latestRev : null))
     : null;
   const livePB = !ins.isIndexProxy
-    ? (adjBookPs && adjBookPs > 0
-        ? livePrice / adjBookPs
+    ? (adjBookPs !== null
+        ? (adjBookPs > 0 ? livePrice / adjBookPs : null)
         : (liveMarketCap && ins.financials?.totalEquity > 0 ? liveMarketCap / ins.financials.totalEquity : null))
     : null;
   const liveEV = !ins.isIndexProxy && liveMarketCap
@@ -3920,13 +4065,6 @@ async function fetchCandlesWithHistory(coin, interval, rangeKey = null) {
   const targetInterval = preset ? preset.hlInterval : interval;
   const barCount = preset ? preset.bars : (targetInterval === '1d' ? 400 : targetInterval === '1w' ? 300 : targetInterval === '1M' ? 240 : 320);
 
-  let hlCandles = [];
-  try {
-    hlCandles = await fetchCandles(coin, targetInterval, now, barCount, true);
-  } catch (_) {
-    hlCandles = [];
-  }
-
   let yfRange = preset?.yfRange || null;
   let yfInterval = preset?.yfInterval || null;
   let cutoffMs = preset?.lookbackMs ? now - preset.lookbackMs : 0;
@@ -3937,6 +4075,13 @@ async function fetchCandlesWithHistory(coin, interval, rangeKey = null) {
     else if (targetInterval === '1w') { yfRange = '10y'; yfInterval = '1wk'; }
     else if (targetInterval === '1M') { yfRange = 'max'; yfInterval = '1mo'; }
   }
+
+  // Parallelize Hyperliquid + multi-year equity history when backfill is very likely needed
+  const eagerBackfill = Boolean(yfRange && yfInterval && (!preset || (rangeKey !== '1D' && rangeKey !== '5D')));
+  const hlPromise = fetchCandles(coin, targetInterval, now, barCount, true).catch(() => []);
+  const histPromise = eagerBackfill ? fetchEquityHistory(coin, yfRange, yfInterval).catch(() => []) : null;
+
+  const hlCandles = await hlPromise;
 
   let hasBackfill = false;
   let finalCandles = hlCandles;
@@ -3949,7 +4094,7 @@ async function fetchCandlesWithHistory(coin, interval, rangeKey = null) {
     const earliestHL = hlCandles.length > 0 ? hlCandles[0].t : Infinity;
     // Fetch equity history if HL data doesn't already cover the full requested range
     if (hlCandles.length < 20 || earliestHL > earliestNeeded + 2 * 86_400_000 || rangeKey === 'ALL' || !preset) {
-      const hist = await fetchEquityHistory(coin, yfRange, yfInterval);
+      const hist = histPromise ? await histPromise : await fetchEquityHistory(coin, yfRange, yfInterval).catch(() => []);
       if (hist.length > 0) {
         const stitched = stitchHistoryWithHL(hist, hlCandles, cutoffMs, category);
         finalCandles = stitched.candles;
@@ -4134,7 +4279,8 @@ async function fetchIntradayPortfolioBenchmarkSeries(holdings, marketsMap, range
     return total;
   });
 
-  const startVal = portfolioVal[0] > 0 ? portfolioVal[0] : 1;
+  const initCostBasis = holdings.reduce((s, h) => s + Math.max(0, (h.qty || 0) * (h.avgPrice || 0)), 0);
+  const startVal = portfolioVal[0] > 0 ? portfolioVal[0] : (initCostBasis > 0 ? initCostBasis : 1);
   const portfolioPct = portfolioVal.map((v) => ((v - startVal) / startVal) * 100);
 
   const buildIntradayBench = (tsMap, hlMarket, requireFreshInWindow = false) => {
@@ -4441,12 +4587,12 @@ async function fetchPortfolioBenchmarkSeries(holdings, marketsMap, rangeKey = '1
     if (needSpyHl && spFull.length > 0) {
       const m = new Map();
       for (const c of spFull) if (Number.isFinite(c.c) && c.c > 0) m.set(toUtcDayKey(c.t), c.c);
-      benchBySym.SPY = { map: m, candles: spFull };
+      benchBySym.SPY = { map: m, candles: spFull, fromHl: true };
     }
     if (needQqqHl && ndxFull.length > 0) {
       const m = new Map();
       for (const c of ndxFull) if (Number.isFinite(c.c) && c.c > 0) m.set(toUtcDayKey(c.t), c.c);
-      benchBySym.QQQ = { map: m, candles: ndxFull };
+      benchBySym.QQQ = { map: m, candles: ndxFull, fromHl: true };
     }
   }
 
@@ -4524,19 +4670,25 @@ async function fetchPortfolioBenchmarkSeries(holdings, marketsMap, rangeKey = '1
     return total;
   });
 
-  const startVal = portfolioVal[0] > 0 ? portfolioVal[0] : 1;
+  const initCostBasisDaily = holdings.reduce((s, h) => s + Math.max(0, (h.qty || 0) * (h.avgPrice || 0)), 0);
+  const startVal = portfolioVal[0] > 0 ? portfolioVal[0] : (initCostBasisDaily > 0 ? initCostBasisDaily : 1);
   const portfolioPct = portfolioVal.map((v) => ((v - startVal) / startVal) * 100);
 
   // Align benchmarks (SPY/QQQ with live Hyperliquid proxy, Mag 7 strictly from the 7 live perpetuals)
-  const sp500Hl = marketsMap?.get('xyz:SP500');
-  const ndxHl = marketsMap?.get('xyz:XYZ100');
+  const sp500Hl = marketsMap?.get(sp500Coin);
+  const ndxHl = marketsMap?.get(ndxCoin);
   const buildBench = (sym, hlProxy) => {
-    const bMap = benchBySym[sym].map;
+    const entry = benchBySym[sym];
+    const bMap = entry.map;
     const keys = Array.from(bMap.keys()).sort();
     if (keys.length === 0) return null;
     const lastKey = keys[keys.length - 1];
     let liveVal = bMap.get(lastKey);
-    if (hlProxy && lastKey < todayKey && Number.isFinite(hlProxy.change24hPct)) {
+    if (entry.fromHl) {
+      if (hlProxy && Number.isFinite(hlProxy.price) && hlProxy.price > 0) {
+        liveVal = hlProxy.price;
+      }
+    } else if (hlProxy && lastKey < todayKey && Number.isFinite(hlProxy.change24hPct)) {
       liveVal = liveVal * (1 + hlProxy.change24hPct / 100);
     }
     const prices = buildAlignedPrices(bMap, liveVal, liveVal);
@@ -4869,6 +5021,18 @@ function getUsMarketSessionInfo(nowMs = Date.now(), isCrypto = false) {
   }
 
   // Overnight 23/5 Global Trading Session: Sun–Thu 9:00 PM – 4:00 AM ET
+  // (Exclude holiday eves where tomorrow is a full-day U.S. exchange holiday)
+  if (mins >= 21 * 60) {
+    const tomorrowNy = getNyClockParts(nowMs + 4 * 3600_000);
+    if (US_MARKET_HOLIDAYS.has(tomorrowNy.dateKey)) {
+      return {
+        code: 'holiday',
+        label: 'Holiday · Perps Live',
+        tone: 'perp',
+        detail: 'U.S. cash exchanges closed for holiday · Hyperliquid 24/7 perps active',
+      };
+    }
+  }
   if (mins >= 21 * 60 || mins < 4 * 60) {
     return {
       code: 'overnight',
@@ -4938,45 +5102,66 @@ function getLastUsRegularCloseStartMs(nowMs = Date.now()) {
 }
 
 const _us4pmCloseCache = new Map();
+const _us4pmInFlight = new Map();
 
 async function fetchUs4pmClose(coin, livePrice = 0, category = 'stock', nowMs = Date.now()) {
   if (!coin || category === 'crypto') return null;
   const target = getLastUsRegularCloseStartMs(nowMs);
   if (!target) return null;
   const cacheKey = `${coin}|${target.startMs}`;
-  if (_us4pmCloseCache.has(cacheKey)) {
-    return _us4pmCloseCache.get(cacheKey);
+  const formatEntry = (entry) => {
+    if (!entry || !Number.isFinite(entry.rawClose) || entry.rawClose <= 0) return null;
+    const closePx = livePrice > 0 ? normalizeSplitPrevDayPx(entry.rawClose, livePrice, category) : entry.rawClose;
+    return { closePx, dateKey: entry.dateKey, startMs: entry.startMs };
+  };
+  const cached = _us4pmCloseCache.get(cacheKey);
+  if (cached) {
+    if (cached.rawClose != null) return formatEntry(cached);
+    if (Date.now() - cached.at < 60_000) return null;
   }
+  const inflight = _us4pmInFlight.get(cacheKey);
+  if (inflight) {
+    return formatEntry(await inflight);
+  }
+  const run = (async () => {
+    try {
+      const raw = await hlInfo({
+        type: 'candleSnapshot',
+        req: {
+          coin,
+          interval: '1h',
+          startTime: target.startMs - 3 * 3600_000,
+          endTime: target.startMs + 2 * 3600_000,
+        },
+      });
+      if (!Array.isArray(raw) || raw.length === 0) {
+        cacheSet(_us4pmCloseCache, cacheKey, { rawClose: null, at: Date.now() }, 300);
+        return null;
+      }
+      let chosen = raw.find((c) => Number(c.t) === target.startMs);
+      if (!chosen) {
+        const prior = raw.filter((c) => Number(c.t) <= target.startMs).sort((a, b) => Number(b.t) - Number(a.t));
+        chosen = prior[0] || null;
+      }
+      const rawClose = chosen ? parseFloat(chosen.c) : NaN;
+      if (!Number.isFinite(rawClose) || rawClose <= 0) {
+        cacheSet(_us4pmCloseCache, cacheKey, { rawClose: null, at: Date.now() }, 300);
+        return null;
+      }
+      const entry = { rawClose, dateKey: target.dateKey, startMs: target.startMs, at: Date.now() };
+      cacheSet(_us4pmCloseCache, cacheKey, entry, 300);
+      return entry;
+    } catch {
+      return null;
+    }
+  })();
+  _us4pmInFlight.set(cacheKey, run);
   try {
-    const raw = await hlInfo({
-      type: 'candleSnapshot',
-      req: {
-        coin,
-        interval: '1h',
-        startTime: target.startMs - 3 * 3600_000,
-        endTime: target.startMs + 2 * 3600_000,
-      },
-    });
-    if (!Array.isArray(raw) || raw.length === 0) {
-      _us4pmCloseCache.set(cacheKey, null);
-      return null;
+    return formatEntry(await run);
+  } finally {
+    if (_us4pmInFlight.get(cacheKey) === run) {
+      _us4pmInFlight.delete(cacheKey);
     }
-    let chosen = raw.find((c) => Number(c.t) === target.startMs);
-    if (!chosen) {
-      const prior = raw.filter((c) => Number(c.t) <= target.startMs).sort((a, b) => Number(b.t) - Number(a.t));
-      chosen = prior[0] || null;
-    }
-    const rawClose = chosen ? parseFloat(chosen.c) : NaN;
-    if (!Number.isFinite(rawClose) || rawClose <= 0) {
-      _us4pmCloseCache.set(cacheKey, null);
-      return null;
-    }
-    const closePx = livePrice > 0 ? normalizeSplitPrevDayPx(rawClose, livePrice, category) : rawClose;
-    const result = { closePx, dateKey: target.dateKey, startMs: target.startMs };
-    _us4pmCloseCache.set(cacheKey, result);
-    return result;
-  } catch {
-    return null;
   }
 }
 

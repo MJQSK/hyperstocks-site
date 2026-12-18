@@ -4477,12 +4477,7 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
   background: rgba(56, 189, 248, 0.24);
 }
 
-/* Compact Portfolio Timeframe Strip (all 15 timeframes fit cleanly on one row) */
-.pf-ranges-bar {
-  flex-wrap: nowrap;
-  flex-shrink: 0;
-}
-
+/* Compact Portfolio Timeframe Strip (wraps cleanly on narrow windows) */
 .pf-ranges-bar .seg-btn {
   padding: 2px 4.5px;
   font-size: 10px;
@@ -4629,7 +4624,7 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
 }
 
 @media (max-width: 960px) {
-  .brand-name {
+  body:not(.platform-ios) .brand-name {
     display: none;
   }
   .tab-bar {
@@ -4665,10 +4660,10 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
 }
 
 @media (max-width: 860px) {
-  #wsStatusText {
+  body:not(.platform-ios) #wsStatusText {
     display: none;
   }
-  .status-pill {
+  body:not(.platform-ios) .status-pill {
     width: 24px;
     height: 24px;
     padding: 0;
@@ -4768,8 +4763,8 @@ body.color-asia .er-badge.miss { border-color: rgba(var(--bear-rgb), 0.32); }
     display: none;
   }
   #btnChangeBasis,
-  #btnColorScheme,
-  #btnLegal {
+  #btnColorRegion,
+  #btnLegalDisclosure {
     padding: 3px 6px;
     font-size: 10px;
   }
@@ -5346,4 +5341,31 @@ body.hs-legal-locked #app {
     width: 100%;
     justify-content: flex-end;
   }
+}
+
+/* Keyboard Focus Visibility & Copyable Financial Readouts */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.kpi-value,
+.kpi-sub,
+.big-price,
+.big-change,
+.val-num,
+.val-sub,
+.holdings-table td,
+.fin-table td,
+.ins-desc,
+.calc-hero-val,
+.calc-kv strong,
+.calc-out-big,
+.calc-table td {
+  user-select: text;
+  -webkit-user-select: text;
 }
